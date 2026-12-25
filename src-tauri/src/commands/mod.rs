@@ -1,0 +1,161 @@
+use crate::bridge::installer;
+use crate::core::{AppSettings, BrowserIntegrationStatus, DownloadTask, GlobalTelemetry};
+use crate::state::AppState;
+use base64::Engine as _;
+use std::collections::HashMap;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use tauri::State;
+
+#[tauri::command]
+pub fn list_tasks(state: State<'_, Arc<AppState>>) -> Vec<DownloadTask> {
+    state.list_tasks()
+}
+
+#[tauri::command]
+pub async fn get_telemetry(state: State<'_, Arc<AppState>>) -> Result<GlobalTelemetry, String> {
+    Ok(state.get_telemetry().await)
+}
+
+#[tauri::command]
+pub async fn add_http_task(
+    state: State<'_, Arc<AppState>>,
+    url: String,
+    filename: Option<String>,
+    save_dir: Option<String>,
+    threads: Option<u32>,
+    headers: Option<HashMap<String, String>>,
+) -> Result<DownloadTask, String> {
+    state
+        .add_http_task(url, filename, save_dir, threads, headers.unwrap_or_default())
+        .await
+}
+
+#[tauri::command]
+pub async fn add_magnet_task(
+    state: State<'_, Arc<AppState>>,
+    magnet: String,
+    save_dir: Option<String>,
+    sequential: Option<bool>,
+) -> Result<DownloadTask, String> {
+    state
+        .add_magnet_task(magnet, save_dir, sequential.unwrap_or(false))
+        .await
+}
+
+#[tauri::command]
+pub async fn add_torrent_file(
+    state: State<'_, Arc<AppState>>,
+    file_path: String,
+    save_dir: Option<String>,
+    sequential: Option<bool>,
+) -> Result<DownloadTask, String> {
+    let bytes = tokio::fs::read(&file_path)
+        .await
+        .map_err(|e| format!("读取种子文件失败: {e}"))?;
+    let name_hint = std::path::Path::new(&file_path)
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string());
+    state
+        .add_torrent_bytes_task(bytes, name_hint, save_dir, sequential.unwrap_or(false))
+        .await
+}
+
+#[tauri::command]
+pub async fn add_torrent_base64(
+    state: State<'_, Arc<AppState>>,
+    torrent_base64: String,
+    filename: Option<String>,
+    save_dir: Option<String>,
+    sequential: Option<bool>,
+) -> Result<DownloadTask, String> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(torrent_base64.trim())
+        .map_err(|e| format!("种子 Base64 解码失败: {e}"))?;
+    state
+        .add_torrent_bytes_task(bytes, filename, save_dir, sequential.unwrap_or(false))
+        .await
+}
+
+#[tauri::command]
+pub async fn confirm_bt_files(
+    state: State<'_, Arc<AppState>>,
+    task_id: String,
+    selected_indices: Vec<usize>,
+    sequential: bool,
+) -> Result<(), String> {
+    state
+        .confirm_bt_files(&task_id, selected_indices, sequential)
+        .await
+}
+
+#[tauri::command]
+pub async fn pause_task(state: State<'_, Arc<AppState>>, task_id: String) -> Result<(), String> {
+    state.pause_task(&task_id).await
+}
+
+#[tauri::command]
+pub async fn resume_task(state: State<'_, Arc<AppState>>, task_id: String) -> Result<(), String> {
+    state.resume_task(&task_id).await
+}
+
+#[tauri::command]
+pub async fn delete_task(
+    state: State<'_, Arc<AppState>>,
+    task_id: String,
+    delete_files: bool,
+) -> Result<(), String> {
+    state.delete_task(&task_id, delete_files).await
+}
+
+#[tauri::command]
+pub async fn refresh_task_link(
+    state: State<'_, Arc<AppState>>,
+    task_id: String,
+    new_url: String,
+    headers: Option<HashMap<String, String>>,
+) -> Result<(), String> {
+    state
+        .refresh_task_link(&task_id, new_url, headers.unwrap_or_default())
+        .await
+}
+
+#[tauri::command]
+pub fn get_settings(state: State<'_, Arc<AppState>>) -> AppSettings {
+    state.get_settings()
+}
+
+#[tauri::command]
+pub fn update_settings(
+    state: State<'_, Arc<AppState>>,
+    settings: AppSettings,
+) -> Result<AppSettings, String> {
+    state.update_settings(settings)
+}
+
+#[tauri::command]
+pub fn get_browser_integration_status(
+    state: State<'_, Arc<AppState>>,
+) -> BrowserIntegrationStatus {
+    let running = state.native_host_running.load(Ordering::Relaxed);
+    installer::detect_integration_status(running)
+}
+
+#[tauri::command]
+pub fn install_browser_extension(
+    browser: String,
+    custom_extension_id: Option<String>,
+) -> Result<String, String> {
+    installer::install_browser_integration(&browser, custom_extension_id.as_deref())
+}
+
+#[tauri::command]
+pub fn register_system_protocols() -> Result<String, String> {
+    installer::register_system_protocols()
+}
+
+#[tauri::command]
+pub fn extract_extension_bundle() -> Result<String, String> {
+    let dir = installer::extract_extension_to_user_dir()?;
+    Ok(dir.to_string_lossy().to_string())
+}

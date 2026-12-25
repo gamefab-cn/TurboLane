@@ -1,0 +1,141 @@
+import { invoke } from "@tauri-apps/api/core";
+import type {
+  AppSettings,
+  BrowserIntegrationStatus,
+  DownloadTask,
+  GlobalTelemetry,
+} from "../types/download";
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+export const api = {
+  listTasks(): Promise<DownloadTask[]> {
+    return invoke<DownloadTask[]>("list_tasks");
+  },
+
+  getTelemetry(): Promise<GlobalTelemetry> {
+    return invoke<GlobalTelemetry>("get_telemetry");
+  },
+
+  addHttpTask(params: {
+    url: string;
+    filename?: string;
+    saveDir?: string;
+    threads?: number;
+    headers?: Record<string, string>;
+  }): Promise<DownloadTask> {
+    return invoke<DownloadTask>("add_http_task", {
+      url: params.url,
+      filename: params.filename || null,
+      saveDir: params.saveDir || null,
+      threads: params.threads ?? null,
+      headers: params.headers ?? null,
+    });
+  },
+
+  addMagnetTask(params: {
+    magnet: string;
+    saveDir?: string;
+    sequential?: boolean;
+  }): Promise<DownloadTask> {
+    return invoke<DownloadTask>("add_magnet_task", {
+      magnet: params.magnet,
+      saveDir: params.saveDir || null,
+      sequential: params.sequential ?? false,
+    });
+  },
+
+  addTorrentFile(params: {
+    filePath: string;
+    saveDir?: string;
+    sequential?: boolean;
+  }): Promise<DownloadTask> {
+    return invoke<DownloadTask>("add_torrent_file", {
+      filePath: params.filePath,
+      saveDir: params.saveDir || null,
+      sequential: params.sequential ?? false,
+    });
+  },
+
+  addTorrentBase64(params: {
+    torrentBase64: string;
+    filename?: string;
+    saveDir?: string;
+    sequential?: boolean;
+  }): Promise<DownloadTask> {
+    return invoke<DownloadTask>("add_torrent_base64", {
+      torrentBase64: params.torrentBase64,
+      filename: params.filename || null,
+      saveDir: params.saveDir || null,
+      sequential: params.sequential ?? false,
+    });
+  },
+
+  confirmBtFiles(params: {
+    taskId: string;
+    selectedIndices: number[];
+    sequential: boolean;
+  }): Promise<void> {
+    return invoke<void>("confirm_bt_files", {
+      taskId: params.taskId,
+      selectedIndices: params.selectedIndices,
+      sequential: params.sequential,
+    });
+  },
+
+  pauseTask(taskId: string): Promise<void> {
+    return invoke<void>("pause_task", { taskId });
+  },
+
+  resumeTask(taskId: string): Promise<void> {
+    return invoke<void>("resume_task", { taskId });
+  },
+
+  deleteTask(taskId: string, deleteFiles: boolean): Promise<void> {
+    return invoke<void>("delete_task", { taskId, deleteFiles });
+  },
+
+  refreshTaskLink(params: {
+    taskId: string;
+    newUrl: string;
+    headers?: Record<string, string>;
+  }): Promise<void> {
+    return invoke<void>("refresh_task_link", {
+      taskId: params.taskId,
+      newUrl: params.newUrl,
+      headers: params.headers ?? null,
+    });
+  },
+
+  getSettings(): Promise<AppSettings> {
+    return invoke<AppSettings>("get_settings");
+  },
+
+  updateSettings(settings: AppSettings): Promise<AppSettings> {
+    return invoke<AppSettings>("update_settings", { settings });
+  },
+
+  getBrowserIntegrationStatus(): Promise<BrowserIntegrationStatus> {
+    return invoke<BrowserIntegrationStatus>("get_browser_integration_status");
+  },
+
+  installBrowserExtension(
+    browser: "chrome" | "edge" | "firefox",
+    customExtensionId?: string
+  ): Promise<string> {
+    return invoke<string>("install_browser_extension", {
+      browser,
+      customExtensionId: customExtensionId || null,
+    });
+  },
+
+  registerSystemProtocols(): Promise<string> {
+    return invoke<string>("register_system_protocols");
+  },
+
+  extractExtensionBundle(): Promise<string> {
+    return invoke<string>("extract_extension_bundle");
+  },
+};

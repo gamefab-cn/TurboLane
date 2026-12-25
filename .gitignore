@@ -1,0 +1,19 @@
+# Dependencies
+node_modules/
+browser-extension/node_modules/
+
+# Build outputs
+dist/
+browser-extension/dist/
+src-tauri/target/
+src-tauri/resources/extension/
+
+# Local / OS / IDE
+.DS_Store
+Thumbs.db
+*.log
+.vscode/
+.idea/
+*.db
+*.db-shm
+*.db-wal

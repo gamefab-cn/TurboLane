@@ -1,0 +1,189 @@
+pub mod bridge;
+pub mod commands;
+pub mod core;
+pub mod db;
+pub mod state;
+
+use crate::bridge::native_host::{self, NativeMessage};
+use crate::state::AppState;
+use base64::Engine as _;
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::TrayIconBuilder;
+use tauri::{Emitter, Manager};
+
+/// 解析命令行传入的 `magnet:` 链接或本地 `.torrent` 路径，转化为统一 IPC 消息
+fn parse_cli_launch_arg(arg: &str) -> Option<NativeMessage> {
+    let trimmed = arg.trim();
+    if trimmed.to_ascii_lowercase().starts_with("magnet:?") {
+        return Some(NativeMessage {
+            version: 1,
+            msg_type: "ADD_TASK".to_string(),
+            payload: serde_json::json!({
+                "kind": "magnet",
+                "url": trimmed,
+            }),
+        });
+    }
+    if trimmed.to_ascii_lowercase().ends_with(".torrent") && std::path::Path::new(trimmed).exists()
+    {
+        if let Ok(bytes) = std::fs::read(trimmed) {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+            let filename = std::path::Path::new(trimmed)
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string());
+            return Some(NativeMessage {
+                version: 1,
+                msg_type: "ADD_TASK".to_string(),
+                payload: serde_json::json!({
+                    "kind": "torrent_base64",
+                    "filename": filename,
+                    "torrentBase64": b64,
+                }),
+            });
+        }
+    }
+    None
+}
+
+pub fn run() {
+    let args: Vec<String> = std::env::args().collect();
+
+    // 1. Native Messaging stdio 模式（由浏览器扩展拉起，不创建 GUI 窗口）
+    if args.iter().any(|a| a == "--native-host") {
+        let code = native_host::run_native_host_stdio();
+        std::process::exit(code);
+    }
+
+    // 2. 单实例唤醒检测：若已有实例在运行且 CLI 传入了 magnet/.torrent，则转发后立即退出
+    let cli_messages: Vec<NativeMessage> = args
+        .iter()
+        .skip(1)
+        .filter_map(|a| parse_cli_launch_arg(a))
+        .collect();
+
+    if !cli_messages.is_empty() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
+        if let Ok(rt) = rt {
+            let forwarded = rt.block_on(async {
+                let mut ok_any = false;
+                for msg in &cli_messages {
+                    if native_host::send_to_running_instance(msg).await.is_ok() {
+                        ok_any = true;
+                    }
+                }
+                ok_any
+            });
+            if forwarded {
+                return;
+            }
+        }
+    }
+
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "turbolane=info".into()),
+        )
+        .init();
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .setup(move |app| {
+            let data_dir = app
+                .path()
+                .app_data_dir()
+                .unwrap_or_else(|_| PathBuf::from(".turbolane-data"));
+
+            let state = AppState::initialize(data_dir)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+
+            // 启动本地单实例 IPC 服务端（Unix Socket / Windows Named Pipe）
+            let ipc_state = state.clone();
+            let app_handle = app.handle().clone();
+            let ipc_started = native_host::spawn_ipc_server(move |msg| {
+                let st = ipc_state.clone();
+                let handle = app_handle.clone();
+                async move {
+                    let resp = st.handle_ipc_message(msg).await;
+                    // 收到外部扩展或协议任务时，自动将主窗口提到前台并通知前端刷新
+                    if resp.ok && resp.resp_type != "PONG" {
+                        if let Some(win) = handle.get_webview_window("main") {
+                            let _ = win.show();
+                            let _ = win.unminimize();
+                            let _ = win.set_focus();
+                        }
+                        let _ = handle.emit("turbolane://tasks-updated", ());
+                    }
+                    resp
+                }
+            });
+            state.native_host_running.store(ipc_started, Ordering::Relaxed);
+
+            // 若首次启动携带了 CLI magnet/.torrent 参数，自动入队
+            if !cli_messages.is_empty() {
+                let boot_state = state.clone();
+                tauri::async_runtime::spawn(async move {
+                    for msg in cli_messages {
+                        let _ = boot_state.handle_ipc_message(msg).await;
+                    }
+                });
+            }
+
+            // 系统托盘（最小化常驻、快速唤起与退出）
+            if let Ok(show_item) = MenuItem::with_id(app, "show", "显示 TurboLane", true, None::<&str>) {
+                if let Ok(quit_item) = MenuItem::with_id(app, "quit", "退出", true, None::<&str>) {
+                    if let Ok(menu) = Menu::with_items(app, &[&show_item, &quit_item]) {
+                        let mut tray_builder = TrayIconBuilder::new()
+                            .menu(&menu)
+                            .tooltip("TurboLane 极道下载器")
+                            .on_menu_event(|app, event| match event.id.as_ref() {
+                                "show" => {
+                                    if let Some(win) = app.get_webview_window("main") {
+                                        let _ = win.show();
+                                        let _ = win.unminimize();
+                                        let _ = win.set_focus();
+                                    }
+                                }
+                                "quit" => {
+                                    app.exit(0);
+                                }
+                                _ => {}
+                            });
+                        if let Some(icon) = app.default_window_icon() {
+                            tray_builder = tray_builder.icon(icon.clone());
+                        }
+                        let _ = tray_builder.build(app);
+                    }
+                }
+            }
+
+            app.manage(state);
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::list_tasks,
+            commands::get_telemetry,
+            commands::add_http_task,
+            commands::add_magnet_task,
+            commands::add_torrent_file,
+            commands::add_torrent_base64,
+            commands::confirm_bt_files,
+            commands::pause_task,
+            commands::resume_task,
+            commands::delete_task,
+            commands::refresh_task_link,
+            commands::get_settings,
+            commands::update_settings,
+            commands::get_browser_integration_status,
+            commands::install_browser_extension,
+            commands::register_system_protocols,
+            commands::extract_extension_bundle,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running TurboLane desktop application");
+}

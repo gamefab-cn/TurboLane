@@ -1,0 +1,224 @@
+import React, { useState } from "react";
+import { Check, Link2, Loader2 } from "lucide-react";
+import type {
+  AppSettings,
+  BrowserIntegrationStatus,
+} from "../types/download";
+import { ChromeIcon, EdgeIcon, FirefoxIcon } from "./BrandIcons";
+
+interface ExtensionPanelProps {
+  status: BrowserIntegrationStatus;
+  settings: AppSettings;
+  onInstallBrowser: (browser: "chrome" | "edge" | "firefox") => Promise<void>;
+  onRegisterProtocols: () => Promise<void>;
+  onToggleSetting: (
+    key: "smartMagnetDetect" | "takeoverBrowserDownloads",
+    value: boolean
+  ) => void;
+}
+
+export const ExtensionPanel: React.FC<ExtensionPanelProps> = ({
+  status,
+  settings,
+  onInstallBrowser,
+  onRegisterProtocols,
+  onToggleSetting,
+}) => {
+  const [installing, setInstalling] = useState<string | null>(null);
+  const [registering, setRegistering] = useState(false);
+
+  const browsers: {
+    id: "chrome" | "edge" | "firefox";
+    name: string;
+    installed: boolean;
+    icon: React.ReactNode;
+  }[] = [
+    {
+      id: "chrome",
+      name: "Chrome 浏览器扩展",
+      installed: status.chromeHostInstalled,
+      icon: <ChromeIcon className="w-6 h-6 shrink-0" />,
+    },
+    {
+      id: "edge",
+      name: "Edge 浏览器扩展",
+      installed: status.edgeHostInstalled,
+      icon: <EdgeIcon className="w-6 h-6 shrink-0" />,
+    },
+    {
+      id: "firefox",
+      name: "Firefox 浏览器扩展",
+      installed: status.firefoxHostInstalled,
+      icon: <FirefoxIcon className="w-6 h-6 shrink-0" />,
+    },
+  ];
+
+  const handleInstall = async (id: "chrome" | "edge" | "firefox") => {
+    setInstalling(id);
+    try {
+      await onInstallBrowser(id);
+    } finally {
+      setInstalling(null);
+    }
+  };
+
+  const handleRegister = async () => {
+    setRegistering(true);
+    try {
+      await onRegisterProtocols();
+    } finally {
+      setRegistering(false);
+    }
+  };
+
+  return (
+    <aside className="w-[272px] shrink-0 bg-[#101520] border-l border-[#1e2636] p-4 flex flex-col justify-between overflow-y-auto select-none">
+      <div>
+        <div className="mb-4">
+          <h2 className="text-[15px] font-semibold text-[#e6edf3]">浏览器扩展</h2>
+          <p className="text-[12px] text-[#7c8ba4] mt-1">
+            点击一键安装与接管设置
+          </p>
+        </div>
+
+        {/* 浏览器一键安装卡片列表 */}
+        <div className="space-y-2.5">
+          {browsers.map((b) => (
+            <div
+              key={b.id}
+              className="rounded-xl bg-[#151c2a] border border-[#232f45] px-3 py-3 flex items-center justify-between gap-2"
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                {b.icon}
+                <span className="text-[13px] font-medium text-[#dce5f4] truncate">
+                  {b.name}
+                </span>
+              </div>
+
+              {b.installed ? (
+                <button
+                  type="button"
+                  onClick={() => handleInstall(b.id)}
+                  title="点击重新注册并更新离线扩展"
+                  className="px-2.5 py-1 rounded-md text-[11.5px] font-medium bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 hover:bg-emerald-500/25 shrink-0 cursor-pointer"
+                >
+                  已安装
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={installing === b.id}
+                  onClick={() => handleInstall(b.id)}
+                  className="px-2.5 py-1 rounded-md text-[11.5px] font-medium bg-blue-600 hover:bg-blue-500 disabled:opacity-60 text-white shrink-0 inline-flex items-center gap-1 cursor-pointer"
+                >
+                  {installing === b.id && (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  )}
+                  点击安装
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+
+        <div className="my-5 border-t border-[#1e273a]" />
+
+        {/* 接管与磁力智能识别开关 */}
+        <div className="space-y-4">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <div className="text-[13.5px] font-medium text-[#e6edf3]">
+                磁力智能识别
+              </div>
+              <div className="text-[11.5px] text-[#7c8ba4] mt-0.5">
+                自动识别网页磁力链接与 Hash
+              </div>
+            </div>
+            <ToggleSwitch
+              checked={settings.smartMagnetDetect}
+              onChange={(val) => onToggleSetting("smartMagnetDetect", val)}
+            />
+          </div>
+
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <div className="text-[13.5px] font-medium text-[#e6edf3]">
+                接管系统下载
+              </div>
+              <div className="text-[11.5px] text-[#7c8ba4] mt-0.5">
+                拦截浏览器默认下载任务
+              </div>
+            </div>
+            <ToggleSwitch
+              checked={settings.takeoverBrowserDownloads}
+              onChange={(val) =>
+                onToggleSetting("takeoverBrowserDownloads", val)
+              }
+            />
+          </div>
+        </div>
+
+        {/* 系统 magnet: / .torrent 协议关联 */}
+        <div className="mt-5 pt-4 border-t border-[#1e273a]">
+          <button
+            type="button"
+            disabled={registering}
+            onClick={handleRegister}
+            className="w-full py-2 px-3 rounded-lg bg-[#172033] hover:bg-[#1d2840] border border-[#283652] text-[12px] text-[#c5d4ec] flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+          >
+            {registering ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : status.magnetProtocolRegistered ? (
+              <Check className="w-3.5 h-3.5 text-emerald-400" />
+            ) : (
+              <Link2 className="w-3.5 h-3.5 text-blue-400" />
+            )}
+            <span>
+              {status.magnetProtocolRegistered
+                ? "已关联 magnet: 与 .torrent"
+                : "注册 magnet: / .torrent 协议"}
+            </span>
+          </button>
+        </div>
+      </div>
+
+      {/* 底部 Native Messaging 运行状态 */}
+      <div className="pt-4 mt-4 border-t border-[#1e273a] flex items-center gap-2 text-[12px] text-[#8b9bb5]">
+        <span
+          className={`w-2 h-2 rounded-full ${
+            status.nativeHostRunning
+              ? "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)]"
+              : "bg-amber-400"
+          }`}
+        />
+        <span>
+          Native Messaging 服务:{" "}
+          <strong className="text-[#c8d5ea] font-medium">
+            {status.nativeHostRunning ? "运行中" : "待机"}
+          </strong>
+        </span>
+      </div>
+    </aside>
+  );
+};
+
+const ToggleSwitch: React.FC<{
+  checked: boolean;
+  onChange: (next: boolean) => void;
+}> = ({ checked, onChange }) => (
+  <button
+    type="button"
+    role="switch"
+    aria-checked={checked}
+    onClick={() => onChange(!checked)}
+    className={`w-10 h-5.5 rounded-full transition-colors p-0.5 shrink-0 cursor-pointer ${
+      checked ? "bg-emerald-500" : "bg-[#2a3449]"
+    }`}
+  >
+    <div
+      className={`w-4.5 h-4.5 rounded-full bg-white shadow transition-transform ${
+        checked ? "translate-x-[18px]" : "translate-x-0"
+      }`}
+    />
+  </button>
+);

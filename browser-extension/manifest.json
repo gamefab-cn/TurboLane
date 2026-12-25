@@ -1,0 +1,46 @@
+{
+  "manifest_version": 3,
+  "name": "TurboLane 极道下载助手",
+  "version": "0.1.0",
+  "description": "接管大文件与 .torrent 下载，智能识别网页磁力链接与 InfoHash，一键批量推送至 TurboLane 桌面端。",
+  "icons": {
+    "32": "icons/32x32.png",
+    "128": "icons/128x128.png"
+  },
+  "action": {
+    "default_title": "TurboLane 极道下载助手",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "32": "icons/32x32.png",
+      "128": "icons/128x128.png"
+    }
+  },
+  "permissions": [
+    "downloads",
+    "cookies",
+    "contextMenus",
+    "storage",
+    "nativeMessaging",
+    "activeTab"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "turbolane@gamefab.cn",
+      "strict_min_version": "115.0"
+    }
+  }
+}

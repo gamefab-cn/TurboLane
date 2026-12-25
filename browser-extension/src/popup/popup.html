@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <title>TurboLane 极道下载助手</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        width: 360px;
+        margin: 0;
+        padding: 14px;
+        background: #0f141e;
+        color: #e6edf3;
+        font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+        font-size: 13px;
+      }
+      .header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding-bottom: 10px;
+        border-bottom: 1px solid #1e283b;
+        margin-bottom: 10px;
+      }
+      .brand {
+        font-weight: 700;
+        font-size: 14px;
+        color: #f0f5fc;
+      }
+      .status {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 11.5px;
+        color: #93a3bd;
+      }
+      .dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: #64748b;
+      }
+      .dot.ok {
+        background: #34d399;
+        box-shadow: 0 0 8px rgba(52, 211, 153, 0.7);
+      }
+      .prefs {
+        display: flex;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 8px 10px;
+        border-radius: 8px;
+        background: #151d2c;
+        border: 1px solid #222e45;
+        margin-bottom: 10px;
+        font-size: 12px;
+      }
+      .prefs label {
+        display: flex;
+        align-items: center;
+        gap: 5px;
+        cursor: pointer;
+        color: #c5d1e5;
+      }
+      .list {
+        max-height: 240px;
+        overflow-y: auto;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+      .item {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 8px 10px;
+        border-radius: 8px;
+        background: #141b29;
+        border: 1px solid #222e45;
+      }
+      .item-left {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        min-width: 0;
+        flex: 1;
+      }
+      .item-label {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        font-size: 12px;
+        color: #dce5f4;
+      }
+      .tag {
+        font-size: 10px;
+        padding: 1px 5px;
+        border-radius: 4px;
+        background: rgba(59, 130, 246, 0.18);
+        color: #60a5fa;
+        flex-shrink: 0;
+      }
+      .btn-sm {
+        padding: 3px 8px;
+        border-radius: 5px;
+        border: none;
+        background: #2563eb;
+        color: #fff;
+        font-size: 11px;
+        cursor: pointer;
+        flex-shrink: 0;
+      }
+      .btn-sm:hover {
+        background: #3b82f6;
+      }
+      .footer {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-top: 10px;
+        padding-top: 10px;
+        border-top: 1px solid #1e283b;
+      }
+      .btn-primary {
+        width: 100%;
+        padding: 8px 12px;
+        border-radius: 8px;
+        border: none;
+        background: #2563eb;
+        color: #fff;
+        font-weight: 600;
+        font-size: 12.5px;
+        cursor: pointer;
+      }
+      .btn-primary:hover {
+        background: #3b82f6;
+      }
+      .btn-primary:disabled {
+        opacity: 0.45;
+        cursor: not-allowed;
+      }
+      .empty {
+        text-align: center;
+        padding: 24px 10px;
+        color: #7787a2;
+        font-size: 12px;
+      }
+      .msg {
+        margin-top: 8px;
+        font-size: 11.5px;
+        color: #34d399;
+        text-align: center;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="header">
+      <span class="brand">TurboLane 极道</span>
+      <span class="status">
+        <span id="status-dot" class="dot"></span>
+        <span id="status-text">检测桌面端...</span>
+      </span>
+    </div>
+
+    <div class="prefs">
+      <label>
+        <input id="pref-takeover" type="checkbox" checked />
+        接管浏览器下载
+      </label>
+      <label>
+        <input id="pref-magnet" type="checkbox" checked />
+        磁力智能识别
+      </label>
+    </div>
+
+    <div id="resource-list" class="list">
+      <div class="empty">正在扫描当前页面资源...</div>
+    </div>
+
+    <div class="footer">
+      <button id="push-all-btn" class="btn-primary" disabled>
+        一键批量推送至 TurboLane
+      </button>
+    </div>
+    <div id="feedback-msg" class="msg"></div>
+
+    <script src="./popup.js"></script>
+  </body>
+</html>
