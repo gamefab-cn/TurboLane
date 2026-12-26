@@ -122,7 +122,7 @@ export const api = {
   },
 
   installBrowserExtension(
-    browser: "chrome" | "edge" | "firefox",
+    browser: "chrome" | "edge" | "brave" | "firefox",
     customExtensionId?: string
   ): Promise<string> {
     return invoke<string>("install_browser_extension", {

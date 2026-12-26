@@ -110,6 +110,8 @@ export interface BrowserIntegrationStatus {
   chromeHostInstalled: boolean;
   edgeDetected: boolean;
   edgeHostInstalled: boolean;
+  braveDetected: boolean;
+  braveHostInstalled: boolean;
   firefoxDetected: boolean;
   firefoxHostInstalled: boolean;
   magnetProtocolRegistered: boolean;

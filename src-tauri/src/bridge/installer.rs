@@ -117,7 +117,7 @@ fn build_firefox_manifest(launcher_path: &Path) -> String {
     .unwrap_or_default()
 }
 
-/// 检测当前系统上 Chrome / Edge / Firefox 浏览器以及 Native Messaging 与协议注册状态
+/// 检测当前系统上 Chrome / Edge / Brave / Firefox 浏览器以及 Native Messaging 与协议注册状态
 pub fn detect_integration_status(native_host_running: bool) -> BrowserIntegrationStatus {
     let ext_dir = user_extension_dir().to_string_lossy().to_string();
 
@@ -133,6 +133,9 @@ pub fn detect_integration_status(native_host_running: bool) -> BrowserIntegratio
         let edge_manifest = home
             .join(".config/microsoft-edge/NativeMessagingHosts")
             .join(format!("{NATIVE_HOST_ID}.json"));
+        let brave_manifest = home
+            .join(".config/BraveSoftware/Brave-Browser/NativeMessagingHosts")
+            .join(format!("{NATIVE_HOST_ID}.json"));
         let firefox_manifest = home
             .join(".mozilla/native-messaging-hosts")
             .join(format!("{NATIVE_HOST_ID}.json"));
@@ -147,6 +150,10 @@ pub fn detect_integration_status(native_host_running: bool) -> BrowserIntegratio
             edge_detected: home.join(".config/microsoft-edge").exists()
                 || which_exists("microsoft-edge"),
             edge_host_installed: edge_manifest.exists(),
+            brave_detected: home.join(".config/BraveSoftware/Brave-Browser").exists()
+                || which_exists("brave-browser")
+                || which_exists("brave"),
+            brave_host_installed: brave_manifest.exists(),
             firefox_detected: home.join(".mozilla").exists() || which_exists("firefox"),
             firefox_host_installed: firefox_manifest.exists(),
             magnet_protocol_registered: desktop_file.exists(),
@@ -165,6 +172,9 @@ pub fn detect_integration_status(native_host_running: bool) -> BrowserIntegratio
         let edge_manifest = home
             .join("Library/Application Support/Microsoft Edge/NativeMessagingHosts")
             .join(format!("{NATIVE_HOST_ID}.json"));
+        let brave_manifest = home
+            .join("Library/Application Support/BraveSoftware/Brave-Browser/NativeMessagingHosts")
+            .join(format!("{NATIVE_HOST_ID}.json"));
         let firefox_manifest = home
             .join("Library/Application Support/Mozilla/NativeMessagingHosts")
             .join(format!("{NATIVE_HOST_ID}.json"));
@@ -174,6 +184,8 @@ pub fn detect_integration_status(native_host_running: bool) -> BrowserIntegratio
             chrome_host_installed: chrome_manifest.exists(),
             edge_detected: Path::new("/Applications/Microsoft Edge.app").exists(),
             edge_host_installed: edge_manifest.exists(),
+            brave_detected: Path::new("/Applications/Brave Browser.app").exists(),
+            brave_host_installed: brave_manifest.exists(),
             firefox_detected: Path::new("/Applications/Firefox.app").exists(),
             firefox_host_installed: firefox_manifest.exists(),
             magnet_protocol_registered: true,
@@ -199,6 +211,11 @@ pub fn detect_integration_status(native_host_running: bool) -> BrowserIntegratio
                 r"Software\Microsoft\Edge\NativeMessagingHosts\{NATIVE_HOST_ID}"
             ))
             .is_ok();
+        let brave_host = hkcu
+            .open_subkey(format!(
+                r"Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\{NATIVE_HOST_ID}"
+            ))
+            .is_ok();
         let firefox_host = hkcu
             .open_subkey(format!(
                 r"Software\Mozilla\NativeMessagingHosts\{NATIVE_HOST_ID}"
@@ -212,6 +229,10 @@ pub fn detect_integration_status(native_host_running: bool) -> BrowserIntegratio
             chrome_host_installed: chrome_host,
             edge_detected: hkcu.open_subkey(r"Software\Microsoft\Edge").is_ok(),
             edge_host_installed: edge_host,
+            brave_detected: hkcu
+                .open_subkey(r"Software\BraveSoftware\Brave-Browser")
+                .is_ok(),
+            brave_host_installed: brave_host,
             firefox_detected: hkcu.open_subkey(r"Software\Mozilla\Firefox").is_ok(),
             firefox_host_installed: firefox_host,
             magnet_protocol_registered: magnet_reg,
@@ -231,7 +252,7 @@ fn which_exists(bin: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// 一键为指定浏览器（"chrome" | "edge" | "firefox"）注册 Native Messaging Host 并释放内置扩展目录
+/// 一键为指定浏览器（"chrome" | "edge" | "brave" | "firefox"）注册 Native Messaging Host 并释放内置扩展目录
 pub fn install_browser_integration(
     browser: &str,
     custom_extension_id: Option<&str>,
@@ -254,6 +275,7 @@ pub fn install_browser_integration(
                 home.join(".config/chromium/NativeMessagingHosts"),
             ],
             "edge" => vec![home.join(".config/microsoft-edge/NativeMessagingHosts")],
+            "brave" => vec![home.join(".config/BraveSoftware/Brave-Browser/NativeMessagingHosts")],
             "firefox" => vec![home.join(".mozilla/native-messaging-hosts")],
             other => return Err(format!("不支持的浏览器标识: {other}")),
         };
@@ -271,6 +293,9 @@ pub fn install_browser_integration(
         let dir = match browser.to_ascii_lowercase().as_str() {
             "chrome" => home.join("Library/Application Support/Google/Chrome/NativeMessagingHosts"),
             "edge" => home.join("Library/Application Support/Microsoft Edge/NativeMessagingHosts"),
+            "brave" => {
+                home.join("Library/Application Support/BraveSoftware/Brave-Browser/NativeMessagingHosts")
+            }
             "firefox" => home.join("Library/Application Support/Mozilla/NativeMessagingHosts"),
             other => return Err(format!("不支持的浏览器标识: {other}")),
         };
@@ -294,19 +319,33 @@ pub fn install_browser_integration(
         std::fs::write(&manifest_path, &manifest_json)
             .map_err(|e| format!("写入 Native Host 清单失败: {e}"))?;
 
-        let subkey = match browser.to_ascii_lowercase().as_str() {
-            "chrome" => format!(r"Software\Google\Chrome\NativeMessagingHosts\{NATIVE_HOST_ID}"),
-            "edge" => format!(r"Software\Microsoft\Edge\NativeMessagingHosts\{NATIVE_HOST_ID}"),
-            "firefox" => format!(r"Software\Mozilla\NativeMessagingHosts\{NATIVE_HOST_ID}"),
+        // Windows 下 Brave 同时支持自身注册表路径与 Chrome 回退路径，双写确保全版本 Brave 均可立即连通
+        let subkeys: Vec<String> = match browser.to_ascii_lowercase().as_str() {
+            "chrome" => vec![format!(
+                r"Software\Google\Chrome\NativeMessagingHosts\{NATIVE_HOST_ID}"
+            )],
+            "edge" => vec![format!(
+                r"Software\Microsoft\Edge\NativeMessagingHosts\{NATIVE_HOST_ID}"
+            )],
+            "brave" => vec![
+                format!(r"Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\{NATIVE_HOST_ID}"),
+                format!(r"Software\Google\Chrome\NativeMessagingHosts\{NATIVE_HOST_ID}"),
+            ],
+            "firefox" => vec![format!(
+                r"Software\Mozilla\NativeMessagingHosts\{NATIVE_HOST_ID}"
+            )],
             other => return Err(format!("不支持的浏览器标识: {other}")),
         };
 
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-        let (key, _) = hkcu
-            .create_subkey(&subkey)
-            .map_err(|e| format!("写入 Windows 注册表失败: {e}"))?;
-        key.set_value("", &manifest_path.to_string_lossy().to_string())
-            .map_err(|e| format!("设置注册表默认值失败: {e}"))?;
+        let manifest_str = manifest_path.to_string_lossy().to_string();
+        for subkey in subkeys {
+            let (key, _) = hkcu
+                .create_subkey(&subkey)
+                .map_err(|e| format!("写入 Windows 注册表失败: {e}"))?;
+            key.set_value("", &manifest_str)
+                .map_err(|e| format!("设置注册表默认值失败: {e}"))?;
+        }
     }
 
     Ok(format!(

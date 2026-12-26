@@ -69,6 +69,8 @@ const DEFAULT_INTEGRATION: BrowserIntegrationStatus = {
   chromeHostInstalled: false,
   edgeDetected: true,
   edgeHostInstalled: false,
+  braveDetected: true,
+  braveHostInstalled: false,
   firefoxDetected: true,
   firefoxHostInstalled: false,
   magnetProtocolRegistered: false,
@@ -446,7 +448,7 @@ export function App() {
   };
 
   const handleInstallBrowser = async (
-    browser: "chrome" | "edge" | "firefox",
+    browser: "chrome" | "edge" | "brave" | "firefox",
     customExtensionId?: string
   ) => {
     if (!inTauri) {

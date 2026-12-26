@@ -88,3 +88,29 @@ export const FirefoxIcon: React.FC<{ className?: string }> = ({
     />
   </svg>
 );
+
+export const BraveIcon: React.FC<{ className?: string }> = ({
+  className = "w-6 h-6",
+}) => (
+  <svg viewBox="0 0 48 48" className={className}>
+    <defs>
+      <linearGradient id="brave-a" x1="8" y1="6" x2="40" y2="44" gradientUnits="userSpaceOnUse">
+        <stop offset="0%" stopColor="#fb542b" />
+        <stop offset="100%" stopColor="#e11d48" />
+      </linearGradient>
+    </defs>
+    <path
+      d="M24 4 L39 10 L42 22 L37 36 L24 44 L11 36 L6 22 L9 10 Z"
+      fill="url(#brave-a)"
+    />
+    <path
+      d="M24 11 L34 15 L35 23 L30 33 L24 37 L18 33 L13 23 L14 15 Z"
+      fill="#fff"
+      fillOpacity="0.92"
+    />
+    <path
+      d="M18 19 L22 22 L19 25 L24 31 L29 25 L26 22 L30 19 L24 16 Z"
+      fill="#fb542b"
+    />
+  </svg>
+);

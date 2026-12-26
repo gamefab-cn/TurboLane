@@ -4,13 +4,13 @@ import type {
   AppSettings,
   BrowserIntegrationStatus,
 } from "../types/download";
-import { ChromeIcon, EdgeIcon, FirefoxIcon } from "./BrandIcons";
+import { BraveIcon, ChromeIcon, EdgeIcon, FirefoxIcon } from "./BrandIcons";
 
 interface ExtensionPanelProps {
   status: BrowserIntegrationStatus;
   settings: AppSettings;
   onInstallBrowser: (
-    browser: "chrome" | "edge" | "firefox",
+    browser: "chrome" | "edge" | "brave" | "firefox",
     customExtensionId?: string
   ) => Promise<void>;
   onRegisterProtocols: () => Promise<void>;
@@ -32,7 +32,7 @@ export const ExtensionPanel: React.FC<ExtensionPanelProps> = ({
   const [customExtId, setCustomExtId] = useState("");
 
   const browsers: {
-    id: "chrome" | "edge" | "firefox";
+    id: "chrome" | "edge" | "brave" | "firefox";
     name: string;
     installed: boolean;
     icon: React.ReactNode;
@@ -50,6 +50,12 @@ export const ExtensionPanel: React.FC<ExtensionPanelProps> = ({
       icon: <EdgeIcon className="w-6 h-6 shrink-0" />,
     },
     {
+      id: "brave",
+      name: "Brave 浏览器扩展",
+      installed: status.braveHostInstalled,
+      icon: <BraveIcon className="w-6 h-6 shrink-0" />,
+    },
+    {
       id: "firefox",
       name: "Firefox 浏览器扩展",
       installed: status.firefoxHostInstalled,
@@ -57,7 +63,7 @@ export const ExtensionPanel: React.FC<ExtensionPanelProps> = ({
     },
   ];
 
-  const handleInstall = async (id: "chrome" | "edge" | "firefox") => {
+  const handleInstall = async (id: "chrome" | "edge" | "brave" | "firefox") => {
     setInstalling(id);
     try {
       await onInstallBrowser(id, customExtId.trim() || undefined);

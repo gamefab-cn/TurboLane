@@ -186,6 +186,8 @@ pub struct BrowserIntegrationStatus {
     pub chrome_host_installed: bool,
     pub edge_detected: bool,
     pub edge_host_installed: bool,
+    pub brave_detected: bool,
+    pub brave_host_installed: bool,
     pub firefox_detected: bool,
     pub firefox_host_installed: bool,
     pub magnet_protocol_registered: bool,
