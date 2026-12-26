@@ -1,4 +1,4 @@
-export type TaskKind = "http" | "magnet" | "torrent" | "media";
+export type TaskKind = "http" | "magnet" | "torrent" | "media" | "telegram";
 
 export type TaskStatus =
   | "queued"
@@ -136,6 +136,41 @@ export interface AppSettings {
   mediaDefaultQuality: string;
   ytdlpPath: string;
   ffmpegPath: string;
+  tgApiId: number;
+  tgApiHash: string;
+  tgProxyUrl: string;
+  tgDcPoolSize: number;
+  tgThreads: number;
+  tgUseTakeout: boolean;
+}
+
+export interface TelegramStatus {
+  configured: boolean;
+  connected: boolean;
+  authorized: boolean;
+  userId: number | null;
+  username: string | null;
+  displayName: string | null;
+  phone: string | null;
+  homeDc: number;
+  poolSize: number;
+  proxyUrl: string;
+  useTakeout: boolean;
+}
+
+export interface TelegramQrLoginState {
+  status: "pending" | "authorized" | "password_required";
+  qrSvg: string | null;
+  qrUrl: string | null;
+  expiresAt: number | null;
+  passwordHint: string | null;
+  account: TelegramStatus | null;
+}
+
+export interface TelegramAuthStepResult {
+  status: "code_sent" | "authorized" | "password_required";
+  passwordHint: string | null;
+  account: TelegramStatus | null;
 }
 
 export interface GlobalTelemetry {

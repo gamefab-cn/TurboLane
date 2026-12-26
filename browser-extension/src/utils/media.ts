@@ -19,7 +19,7 @@ export type MediaStreamType = "page" | "hls" | "dash" | "video" | "audio";
 
 export interface SniffedItem {
   id: string;
-  kind: "magnet" | "torrent" | "media";
+  kind: "magnet" | "torrent" | "media" | "telegram";
   url: string;
   label: string;
   source: "link" | "plaintext" | "bare_hash" | "media_page" | "dom_media" | "network_media";

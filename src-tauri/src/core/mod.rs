@@ -4,6 +4,7 @@ pub mod disk_io;
 pub mod http_engine;
 pub mod media_engine;
 pub mod rate_limiter;
+pub mod tg_engine;
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -17,6 +18,7 @@ pub enum TaskKind {
     Magnet,
     Torrent,
     Media,
+    Telegram,
 }
 
 /// 任务生命周期状态
@@ -34,7 +36,7 @@ pub enum TaskStatus {
     Error,
 }
 
-/// HTTP 分片状态
+/// HTTP / Telegram 分片状态
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SegmentState {
@@ -177,6 +179,14 @@ pub struct DownloadTask {
     pub updated_at: i64,
 }
 
+fn default_tg_dc_pool_size() -> u32 {
+    4
+}
+
+fn default_tg_threads() -> u32 {
+    4
+}
+
 fn default_true() -> bool {
     true
 }
@@ -211,6 +221,19 @@ pub struct AppSettings {
     pub ytdlp_path: String,
     #[serde(default)]
     pub ffmpeg_path: String,
+    // Telegram MTProto 阶段 1 配置（兼容旧版 SQLite JSON 反序列化）
+    #[serde(default)]
+    pub tg_api_id: i32,
+    #[serde(default)]
+    pub tg_api_hash: String,
+    #[serde(default)]
+    pub tg_proxy_url: String,
+    #[serde(default = "default_tg_dc_pool_size")]
+    pub tg_dc_pool_size: u32,
+    #[serde(default = "default_tg_threads")]
+    pub tg_threads: u32,
+    #[serde(default = "default_true")]
+    pub tg_use_takeout: bool,
 }
 
 impl Default for AppSettings {
@@ -238,8 +261,54 @@ impl Default for AppSettings {
             media_default_quality: "best".to_string(),
             ytdlp_path: String::new(),
             ffmpeg_path: String::new(),
+            tg_api_id: 0,
+            tg_api_hash: String::new(),
+            tg_proxy_url: String::new(),
+            tg_dc_pool_size: 4,
+            tg_threads: 4,
+            tg_use_takeout: true,
         }
     }
+}
+
+/// Telegram 账号与连接池状态
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelegramStatus {
+    pub configured: bool,
+    pub connected: bool,
+    pub authorized: bool,
+    pub user_id: Option<i64>,
+    pub username: Option<String>,
+    pub display_name: Option<String>,
+    pub phone: Option<String>,
+    pub home_dc: i32,
+    pub pool_size: u32,
+    pub proxy_url: String,
+    pub use_takeout: bool,
+}
+
+/// Telegram 二维码登录状态响应
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelegramQrLoginState {
+    /// "pending" | "authorized" | "password_required"
+    pub status: String,
+    pub qr_svg: Option<String>,
+    pub qr_url: Option<String>,
+    pub expires_at: Option<i32>,
+    pub password_hint: Option<String>,
+    pub account: Option<TelegramStatus>,
+}
+
+/// Telegram 手机号验证码/2FA 登录响应
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelegramAuthStepResult {
+    /// "code_sent" | "authorized" | "password_required"
+    pub status: String,
+    pub password_hint: Option<String>,
+    pub account: Option<TelegramStatus>,
 }
 
 /// 全局实时遥测（驱动侧栏与顶栏仪表）

@@ -1,7 +1,7 @@
 use crate::bridge::installer;
 use crate::core::{
     AppSettings, BrowserIntegrationStatus, DownloadTask, GlobalTelemetry, MediaProbeResult,
-    MediaToolchainStatus,
+    MediaToolchainStatus, TelegramAuthStepResult, TelegramQrLoginState, TelegramStatus,
 };
 use crate::state::AppState;
 use base64::Engine as _;
@@ -145,6 +145,60 @@ pub async fn confirm_media_format(
     state
         .confirm_media_format(&task_id, format_selector, audio_only, custom_name)
         .await
+}
+
+#[tauri::command]
+pub async fn add_telegram_tasks(
+    state: State<'_, Arc<AppState>>,
+    links: String,
+    save_dir: Option<String>,
+    threads: Option<u32>,
+    expand_album: Option<bool>,
+) -> Result<Vec<DownloadTask>, String> {
+    state
+        .add_telegram_tasks(links, save_dir, threads, expand_album.unwrap_or(true))
+        .await
+}
+
+#[tauri::command]
+pub async fn tg_get_status(state: State<'_, Arc<AppState>>) -> Result<TelegramStatus, String> {
+    Ok(state.tg_get_status().await)
+}
+
+#[tauri::command]
+pub async fn tg_poll_qr_login(
+    state: State<'_, Arc<AppState>>,
+) -> Result<TelegramQrLoginState, String> {
+    state.tg_poll_qr_login().await
+}
+
+#[tauri::command]
+pub async fn tg_request_phone_code(
+    state: State<'_, Arc<AppState>>,
+    phone: String,
+) -> Result<TelegramAuthStepResult, String> {
+    state.tg_request_phone_code(&phone).await
+}
+
+#[tauri::command]
+pub async fn tg_submit_phone_code(
+    state: State<'_, Arc<AppState>>,
+    code: String,
+) -> Result<TelegramAuthStepResult, String> {
+    state.tg_submit_phone_code(&code).await
+}
+
+#[tauri::command]
+pub async fn tg_submit_2fa_password(
+    state: State<'_, Arc<AppState>>,
+    password: String,
+) -> Result<TelegramAuthStepResult, String> {
+    state.tg_submit_2fa_password(&password).await
+}
+
+#[tauri::command]
+pub async fn tg_logout(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    state.tg_logout().await
 }
 
 #[tauri::command]

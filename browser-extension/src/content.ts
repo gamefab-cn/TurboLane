@@ -12,6 +12,11 @@ import {
   type MediaSiteId,
   type SniffedItem,
 } from "./utils/media";
+import {
+  extractTelegramLinks,
+  formatTelegramLinkLabel,
+  normalizeTelegramMessageUrl,
+} from "./utils/telegram";
 
 const SKIP_TAGS = new Set([
   "SCRIPT",
@@ -374,7 +379,7 @@ function updateFloatingMediaPill(
   document.documentElement.appendChild(pill);
 }
 
-/** 2-5. 整页嗅探：在线视频页 + DOM 音视频 + 标准磁力 + 纯文本磁力 + 上下文裸 InfoHash + .torrent */
+/** 2-5. 整页嗅探：在线视频页 + DOM 音视频 + Telegram t.me + 标准磁力 + 纯文本磁力 + 上下文裸 InfoHash + .torrent */
 function scanPageResources() {
   if (window.location.href !== lastKnownHref) {
     lastKnownHref = window.location.href;
@@ -387,66 +392,111 @@ function scanPageResources() {
   const { primaryTarget } = collectMediaItems(dedup);
   updateFloatingMediaPill(primaryTarget);
 
-  if (smartMagnetEnabled) {
-    // A. 标准 <a> 标签中的 magnet: 与 .torrent
-    const anchors = document.querySelectorAll<HTMLAnchorElement>("a[href]");
-    for (const a of anchors) {
-      const href = a.href || "";
-      const lower = href.toLowerCase();
-      if (lower.startsWith("magnet:?")) {
-        const hash = normalizeInfoHash(href);
-        if (hash && !dedup.has(hash)) {
-          dedup.set(hash, {
-            id: hash,
-            kind: "magnet",
-            url: href,
-            label:
-              extractMagnetDisplayName(href) ||
-              a.textContent?.trim() ||
-              `magnet-${hash.slice(0, 8)}`,
-            source: "link",
-          });
-        }
-      } else if (lower.split("?")[0].endsWith(".torrent")) {
-        if (!dedup.has(href)) {
-          const seg = href.split("?")[0].split("/").pop() || "download.torrent";
-          dedup.set(href, {
-            id: href,
-            kind: "torrent",
-            url: href,
-            label: decodeURIComponent(seg),
-            source: "link",
+  // 0.5 若当前页面本身就是 Telegram 单条消息页（如 t.me/channel/123），直接纳入清单
+  const currentPageTg = normalizeTelegramMessageUrl(window.location.href);
+  if (currentPageTg && !dedup.has(currentPageTg)) {
+    dedup.set(currentPageTg, {
+      id: currentPageTg,
+      kind: "telegram",
+      url: currentPageTg,
+      label: formatTelegramLinkLabel(currentPageTg),
+      source: "link",
+    });
+  }
+
+  // A. 标准 <a> 标签中的 magnet:、.torrent 与 Telegram t.me/ 消息链接
+  const anchors = document.querySelectorAll<HTMLAnchorElement>("a[href]");
+  for (const a of anchors) {
+    const href = a.href || "";
+    const lower = href.toLowerCase();
+    if (smartMagnetEnabled && lower.startsWith("magnet:?")) {
+      const hash = normalizeInfoHash(href);
+      if (hash && !dedup.has(hash)) {
+        dedup.set(hash, {
+          id: hash,
+          kind: "magnet",
+          url: href,
+          label:
+            extractMagnetDisplayName(href) ||
+            a.textContent?.trim() ||
+            `magnet-${hash.slice(0, 8)}`,
+          source: "link",
+        });
+      }
+    } else if (smartMagnetEnabled && lower.split("?")[0].endsWith(".torrent")) {
+      if (!dedup.has(href)) {
+        const seg = href.split("?")[0].split("/").pop() || "download.torrent";
+        dedup.set(href, {
+          id: href,
+          kind: "torrent",
+          url: href,
+          label: decodeURIComponent(seg),
+          source: "link",
+        });
+      }
+    } else {
+      const tgUrl = normalizeTelegramMessageUrl(href);
+      if (tgUrl && !dedup.has(tgUrl)) {
+        const anchorText = a.textContent?.trim();
+        const label =
+          anchorText &&
+          anchorText.length > 0 &&
+          anchorText.length <= 48 &&
+          !anchorText.startsWith("http")
+            ? `${formatTelegramLinkLabel(tgUrl)} · ${anchorText}`
+            : formatTelegramLinkLabel(tgUrl);
+        dedup.set(tgUrl, {
+          id: tgUrl,
+          kind: "telegram",
+          url: tgUrl,
+          label,
+          source: "link",
+        });
+      }
+    }
+  }
+
+  // B. TreeWalker 扫描可见文本节点（跳过 script/style/input/textarea/contenteditable）
+  if (document.body) {
+    const walker = document.createTreeWalker(
+      document.body,
+      NodeFilter.SHOW_TEXT,
+      {
+        acceptNode(node) {
+          const parent = node.parentElement;
+          if (!parent) return NodeFilter.FILTER_REJECT;
+          if (SKIP_TAGS.has(parent.tagName)) return NodeFilter.FILTER_REJECT;
+          if (parent.isContentEditable) return NodeFilter.FILTER_REJECT;
+          if (parent.closest("a[href]")) return NodeFilter.FILTER_SKIP;
+          if (parent.closest(`[${BADGE_ATTR}]`)) return NodeFilter.FILTER_REJECT;
+          const text = node.nodeValue || "";
+          if (text.length < 16) return NodeFilter.FILTER_SKIP;
+          return NodeFilter.FILTER_ACCEPT;
+        },
+      }
+    );
+
+    let current: Node | null;
+    let scannedNodes = 0;
+    while ((current = walker.nextNode()) && scannedNodes < 2500) {
+      scannedNodes++;
+      const text = current.nodeValue || "";
+
+      // 纯文本 Telegram t.me 消息链接
+      const tgLinks = extractTelegramLinks(text);
+      for (const tgUrl of tgLinks) {
+        if (!dedup.has(tgUrl)) {
+          dedup.set(tgUrl, {
+            id: tgUrl,
+            kind: "telegram",
+            url: tgUrl,
+            label: formatTelegramLinkLabel(tgUrl),
+            source: "plaintext",
           });
         }
       }
-    }
 
-    // B. TreeWalker 扫描可见文本节点（跳过 script/style/input/textarea/contenteditable）
-    if (document.body) {
-      const walker = document.createTreeWalker(
-        document.body,
-        NodeFilter.SHOW_TEXT,
-        {
-          acceptNode(node) {
-            const parent = node.parentElement;
-            if (!parent) return NodeFilter.FILTER_REJECT;
-            if (SKIP_TAGS.has(parent.tagName)) return NodeFilter.FILTER_REJECT;
-            if (parent.isContentEditable) return NodeFilter.FILTER_REJECT;
-            if (parent.closest("a[href]")) return NodeFilter.FILTER_SKIP;
-            if (parent.closest(`[${BADGE_ATTR}]`)) return NodeFilter.FILTER_REJECT;
-            const text = node.nodeValue || "";
-            if (text.length < 32) return NodeFilter.FILTER_SKIP;
-            return NodeFilter.FILTER_ACCEPT;
-          },
-        }
-      );
-
-      let current: Node | null;
-      let scannedNodes = 0;
-      while ((current = walker.nextNode()) && scannedNodes < 2500) {
-        scannedNodes++;
-        const text = current.nodeValue || "";
-
+      if (smartMagnetEnabled && text.length >= 32) {
         // 纯文本完整 magnet 链接：纳入嗅探清单并注入轻量按钮
         const magnets = extractFullMagnets(text);
         for (const mag of magnets) {

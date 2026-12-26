@@ -6,6 +6,9 @@ import type {
   GlobalTelemetry,
   MediaProbeResult,
   MediaToolchainStatus,
+  TelegramAuthStepResult,
+  TelegramQrLoginState,
+  TelegramStatus,
 } from "../types/download";
 
 export function isTauriRuntime(): boolean {
@@ -131,6 +134,44 @@ export const api = {
       audioOnly: params.audioOnly,
       customName: params.customName || null,
     });
+  },
+
+  addTelegramTasks(params: {
+    links: string;
+    saveDir?: string;
+    threads?: number;
+    expandAlbum?: boolean;
+  }): Promise<DownloadTask[]> {
+    return invoke<DownloadTask[]>("add_telegram_tasks", {
+      links: params.links,
+      saveDir: params.saveDir || null,
+      threads: params.threads ?? null,
+      expandAlbum: params.expandAlbum ?? true,
+    });
+  },
+
+  tgGetStatus(): Promise<TelegramStatus> {
+    return invoke<TelegramStatus>("tg_get_status");
+  },
+
+  tgPollQrLogin(): Promise<TelegramQrLoginState> {
+    return invoke<TelegramQrLoginState>("tg_poll_qr_login");
+  },
+
+  tgRequestPhoneCode(phone: string): Promise<TelegramAuthStepResult> {
+    return invoke<TelegramAuthStepResult>("tg_request_phone_code", { phone });
+  },
+
+  tgSubmitPhoneCode(code: string): Promise<TelegramAuthStepResult> {
+    return invoke<TelegramAuthStepResult>("tg_submit_phone_code", { code });
+  },
+
+  tgSubmit2faPassword(password: string): Promise<TelegramAuthStepResult> {
+    return invoke<TelegramAuthStepResult>("tg_submit_2fa_password", { password });
+  },
+
+  tgLogout(): Promise<void> {
+    return invoke<void>("tg_logout");
   },
 
   confirmBtFiles(params: {

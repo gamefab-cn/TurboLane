@@ -9,6 +9,7 @@ import {
   Music,
   RefreshCw,
   Search,
+  Send,
   Settings,
   SlidersHorizontal,
   Upload,
@@ -42,12 +43,15 @@ const QUALITY_PRESETS: {
 ];
 
 interface NewTaskModalProps {
-  initialMode: "http" | "media" | "magnet";
+  initialMode: "http" | "media" | "magnet" | "telegram";
   defaultDir: string;
   defaultThreads: number;
   defaultQuality: string;
   mediaToolchain: MediaToolchainStatus;
   onInstallYtdlp: () => Promise<void>;
+  defaultTgThreads: number;
+  tgAuthorized: boolean;
+  onOpenTelegramLogin: () => void;
   onClose: () => void;
   onSubmitHttp: (payload: {
     url: string;
@@ -75,6 +79,12 @@ interface NewTaskModalProps {
     saveDir?: string;
     sequential: boolean;
   }) => Promise<void>;
+  onSubmitTelegram: (payload: {
+    links: string;
+    saveDir?: string;
+    threads: number;
+    expandAlbum: boolean;
+  }) => Promise<void>;
 }
 
 export const NewTaskModal: React.FC<NewTaskModalProps> = ({
@@ -84,17 +94,24 @@ export const NewTaskModal: React.FC<NewTaskModalProps> = ({
   defaultQuality,
   mediaToolchain,
   onInstallYtdlp,
+  defaultTgThreads,
+  tgAuthorized,
+  onOpenTelegramLogin,
   onClose,
   onSubmitHttp,
   onSubmitMedia,
   onSubmitMagnet,
   onSubmitTorrentFile,
+  onSubmitTelegram,
 }) => {
-  const [mode, setMode] = useState<"http" | "media" | "magnet">(initialMode);
+  const [mode, setMode] = useState<"http" | "media" | "magnet" | "telegram">(initialMode);
   const [url, setUrl] = useState("");
   const [filename, setFilename] = useState("");
   const [saveDir, setSaveDir] = useState(defaultDir);
   const [threads, setThreads] = useState(defaultThreads);
+  const [tgThreads, setTgThreads] = useState(defaultTgThreads);
+  const [tgLinks, setTgLinks] = useState("");
+  const [expandAlbum, setExpandAlbum] = useState(true);
   const [referer, setReferer] = useState("");
   const [cookie, setCookie] = useState("");
   const [magnet, setMagnet] = useState("");
@@ -225,12 +242,22 @@ export const NewTaskModal: React.FC<NewTaskModalProps> = ({
           audioOnly,
           headers: Object.keys(headers).length > 0 ? headers : undefined,
         });
-      } else {
+      } else if (mode === "magnet") {
         if (!magnet.trim()) throw new Error("请输入磁力链接或 40 位/32 位 InfoHash");
         await onSubmitMagnet({
           magnet: magnet.trim(),
           saveDir: saveDir.trim() || undefined,
           sequential,
+        });
+      } else {
+        if (!tgLinks.trim()) {
+          throw new Error("请输入 Telegram 消息链接（支持公开/私有/受限频道及范围）");
+        }
+        await onSubmitTelegram({
+          links: tgLinks.trim(),
+          saveDir: saveDir.trim() || undefined,
+          threads: tgThreads,
+          expandAlbum,
         });
       }
       onClose();
@@ -248,15 +275,19 @@ export const NewTaskModal: React.FC<NewTaskModalProps> = ({
           ? "新建多线程下载任务"
           : mode === "media"
           ? "新建在线音视频任务 (yt-dlp)"
-          : "新建磁力 / BT 种子任务"
+          : mode === "magnet"
+          ? "新建磁力 / BT 种子任务"
+          : "新建 Telegram 多线程下载任务"
       }
       icon={
         mode === "http" ? (
           <Globe className="w-4 h-4 text-blue-400" />
         ) : mode === "media" ? (
           <Film className="w-4 h-4 text-sky-400" />
-        ) : (
+        ) : mode === "magnet" ? (
           <Magnet className="w-4 h-4 text-purple-400" />
+        ) : (
+          <Send className="w-4 h-4 text-sky-400" />
         )
       }
       onClose={onClose}
@@ -294,6 +325,17 @@ export const NewTaskModal: React.FC<NewTaskModalProps> = ({
           }`}
         >
           磁力 / .torrent
+        </button>
+        <button
+          type="button"
+          onClick={() => setMode("telegram")}
+          className={`flex-1 py-2 rounded-lg text-[12.5px] font-medium border transition-colors cursor-pointer ${
+            mode === "telegram"
+              ? "bg-sky-600/20 border-sky-500 text-sky-300"
+              : "bg-[#141b28] border-[#253147] text-[#8d9cb5] hover:text-white"
+          }`}
+        >
+          Telegram
         </button>
       </div>
 
@@ -518,7 +560,7 @@ export const NewTaskModal: React.FC<NewTaskModalProps> = ({
               </div>
             </div>
           </>
-        ) : (
+        ) : mode === "magnet" ? (
           <>
             <div>
               <label className="block text-[#9fb0cc] mb-1">
@@ -550,6 +592,62 @@ export const NewTaskModal: React.FC<NewTaskModalProps> = ({
                   className="accent-blue-500"
                 />
                 <span>顺序下载（边下边播）</span>
+              </label>
+            </div>
+          </>
+        ) : (
+          <>
+            {!tgAuthorized && (
+              <div className="flex items-center justify-between px-3 py-2 rounded-lg bg-amber-500/15 border border-amber-500/30 text-amber-200 text-[12px]">
+                <span>尚未登录 Telegram 账号，需先扫码或手机号登录后下载</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onOpenTelegramLogin();
+                  }}
+                  className="px-2.5 py-1 rounded bg-sky-600 hover:bg-sky-500 text-white font-medium shrink-0 cursor-pointer"
+                >
+                  去登录
+                </button>
+              </div>
+            )}
+
+            <div>
+              <label className="block text-[#9fb0cc] mb-1">
+                Telegram 消息链接（支持公开、私有/受限频道、范围批量，每行一条）
+              </label>
+              <textarea
+                rows={3}
+                value={tgLinks}
+                onChange={(e) => setTgLinks(e.target.value)}
+                placeholder={"https://t.me/channel_name/1234\nhttps://t.me/c/1987654321/100-105"}
+                className="w-full px-3 py-2 rounded-lg bg-[#0f141f] border border-[#27344d] text-[#e6edf3] font-mono text-[12px] focus:outline-none focus:border-sky-500"
+              />
+            </div>
+
+            <div className="grid grid-cols-2 gap-3 items-center">
+              <div>
+                <label className="block text-[#9fb0cc] mb-1">
+                  单文件分块线程 ({tgThreads} 线程 · 多 DC 连接池)
+                </label>
+                <input
+                  type="range"
+                  min={1}
+                  max={16}
+                  value={tgThreads}
+                  onChange={(e) => setTgThreads(Number(e.target.value))}
+                  className="w-full accent-sky-500"
+                />
+              </div>
+              <label className="flex items-center gap-2 text-[#b9c6db] cursor-pointer mt-4">
+                <input
+                  type="checkbox"
+                  checked={expandAlbum}
+                  onChange={(e) => setExpandAlbum(e.target.checked)}
+                  className="accent-sky-500"
+                />
+                <span>自动展开同组相册媒体</span>
               </label>
             </div>
           </>
@@ -595,7 +693,7 @@ export const NewTaskModal: React.FC<NewTaskModalProps> = ({
             disabled={submitting}
             className="px-5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-60 text-white font-medium cursor-pointer"
           >
-            {submitting ? "正在创建..." : "立即下载"}
+            {submitting ? "正在解析并创建..." : "立即下载"}
           </button>
         </div>
       </form>

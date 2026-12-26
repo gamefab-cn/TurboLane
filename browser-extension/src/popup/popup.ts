@@ -105,7 +105,7 @@ function updateTabButtons() {
   const btCount = currentItems.filter((i) => i.kind !== "media").length;
   tabAll.textContent = `全部 (${currentItems.length})`;
   tabMedia.textContent = `音视频 (${mediaCount})`;
-  tabBt.textContent = `磁力/种子 (${btCount})`;
+  tabBt.textContent = `磁力/TG (${btCount})`;
 
   tabAll.classList.toggle("active", activeFilter === "all");
   tabMedia.classList.toggle("active", activeFilter === "media");
@@ -137,7 +137,7 @@ function renderList() {
         '<div class="empty">已识别当前页面视频，点击上方按钮即可选画质 / 直接下载 / 提取音频</div>';
     } else {
       listEl.innerHTML =
-        '<div class="empty">当前页面未侦测到音视频流、磁力链接或 .torrent 种子<br/>可点击左下角「解析当前页」尝试用 yt-dlp 探测</div>';
+        '<div class="empty">当前页面未侦测到音视频流、磁力链接、.torrent 或 t.me 链接<br/>可点击左下角「解析当前页」尝试用 yt-dlp 探测</div>';
     }
     pushAllBtn.disabled = currentItems.length === 0;
     pushAllBtn.textContent =
@@ -171,6 +171,9 @@ function renderList() {
       } else {
         tag.textContent = "VIDEO";
       }
+    } else if (item.kind === "telegram") {
+      tag.className = "tag tg";
+      tag.textContent = "TG";
     } else {
       tag.className = "tag";
       tag.textContent =
@@ -240,7 +243,12 @@ function renderList() {
       btn.className = "btn-sm";
       btn.textContent = "下载";
       btn.addEventListener("click", () => {
-        const msgType = item.kind === "torrent" ? "PUSH_TORRENT" : "PUSH_MAGNET";
+        const msgType =
+          item.kind === "telegram"
+            ? "PUSH_TELEGRAM"
+            : item.kind === "torrent"
+            ? "PUSH_TORRENT"
+            : "PUSH_MAGNET";
         chrome.runtime.sendMessage(
           { type: msgType, url: item.url, filename: item.label, referrer: currentTabUrl },
           (resp) => {

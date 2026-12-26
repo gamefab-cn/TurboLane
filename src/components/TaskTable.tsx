@@ -12,6 +12,7 @@ import {
   Magnet,
   Music,
   RefreshCw,
+  Send,
   ShieldCheck,
   SlidersHorizontal,
   Trash2,
@@ -46,6 +47,9 @@ function renderFileIcon(task: DownloadTask) {
     ) : (
       <Film className="w-4 h-4 text-sky-400" />
     );
+  }
+  if (task.kind === "telegram") {
+    return <Send className="w-4 h-4 text-sky-400" />;
   }
   const lower = task.name.toLowerCase();
   if (lower.endsWith(".mkv") || lower.endsWith(".mp4") || lower.endsWith(".avi")) {
@@ -128,6 +132,13 @@ function renderStatusBadge(task: DownloadTask) {
         return (
           <span className="inline-flex items-center px-2.5 py-0.5 rounded-md text-[11.5px] font-medium bg-sky-500/15 text-sky-300 border border-sky-500/30">
             {formatMediaQualityLabel(task.mediaFormat, task.mediaAudioOnly)}
+          </span>
+        );
+      }
+      if (task.kind === "telegram") {
+        return (
+          <span className="inline-flex items-center px-2.5 py-0.5 rounded-md text-[11.5px] font-medium bg-sky-500/15 text-sky-300 border border-sky-500/30">
+            TG ({task.activeThreads > 0 ? task.activeThreads : task.threads} 线程)
           </span>
         );
       }

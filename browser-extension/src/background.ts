@@ -10,6 +10,10 @@ import {
   type MediaSiteId,
   type SniffedItem,
 } from "./utils/media";
+import {
+  extractTelegramLinks,
+  normalizeTelegramMessageUrl,
+} from "./utils/telegram";
 
 const NATIVE_HOST_ID = "cn.gamefab.turbolane";
 const MAX_NET_MEDIA_PER_TAB = 36;
@@ -253,6 +257,24 @@ async function pushMediaTask(params: {
   });
 }
 
+async function pushTelegramTask(rawUrl: string): Promise<any> {
+  const canonical = normalizeTelegramMessageUrl(rawUrl) || rawUrl.trim();
+  if (!canonical) {
+    throw new Error("未识别到合法的 Telegram 消息链接");
+  }
+  return sendNative({
+    version: 1,
+    type: "ADD_TASK",
+    payload: {
+      kind: "telegram",
+      url: canonical,
+      filename: null,
+      headers: {},
+      torrentBase64: null,
+    },
+  });
+}
+
 function guessFilename(url: string, fallback: string): string {
   try {
     const u = new URL(url);
@@ -344,7 +366,7 @@ async function refreshTabBadge(tabId: number) {
   }
 }
 
-// 1. 注册右键菜单（常规链接 + 在线视频/音频 yt-dlp + 划词裸 Hash 补全磁力）
+// 1. 注册右键菜单（常规链接 + 在线视频/音频 yt-dlp + 划词裸 Hash / Telegram 链接）
 chrome.runtime.onInstalled.addListener(() => {
   chrome.contextMenus.removeAll(() => {
     chrome.contextMenus.create({
@@ -359,7 +381,7 @@ chrome.runtime.onInstalled.addListener(() => {
     });
     chrome.contextMenus.create({
       id: "turbolane-selection-magnet",
-      title: "用 TurboLane 补全磁力 / InfoHash 并下载",
+      title: "用 TurboLane 解析磁力 / InfoHash / Telegram 链接并下载",
       contexts: ["selection"],
     });
   });
@@ -383,6 +405,8 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
       const detected = detectVideoPage(link);
       if (link.toLowerCase().startsWith("magnet:?")) {
         await pushMagnetTask(link);
+      } else if (normalizeTelegramMessageUrl(link)) {
+        await pushTelegramTask(link);
       } else if (link.toLowerCase().split("?")[0].endsWith(".torrent")) {
         await pushTorrentViaBase64(link, undefined, tab?.url);
       } else if (detected) {
@@ -399,7 +423,12 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
       info.menuItemId === "turbolane-selection-magnet" &&
       info.selectionText
     ) {
-      await pushMagnetTask(info.selectionText);
+      const tgLinks = extractTelegramLinks(info.selectionText);
+      if (tgLinks.length > 0) {
+        await pushTelegramTask(tgLinks.join("\n"));
+      } else {
+        await pushMagnetTask(info.selectionText);
+      }
     }
   } catch (err) {
     console.warn("[TurboLane] 右键菜单推送失败:", err);
@@ -581,6 +610,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         break;
       }
 
+      case "PUSH_TELEGRAM": {
+        const resp = await pushTelegramTask(String(message.url || ""));
+        sendResponse({ ok: true, response: resp });
+        break;
+      }
+
       case "PUSH_BATCH": {
         const items: SniffedItem[] = Array.isArray(message.items)
           ? message.items
@@ -592,6 +627,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           try {
             if (item.kind === "magnet") {
               await pushMagnetTask(item.url);
+              successCount++;
+            } else if (item.kind === "telegram") {
+              await pushTelegramTask(item.url);
               successCount++;
             } else if (item.kind === "torrent") {
               await pushTorrentViaBase64(item.url, item.label, referrer);

@@ -10,6 +10,7 @@ import {
   Plus,
   Puzzle,
   Search,
+  Send,
   Settings,
 } from "lucide-react";
 import { api, isTauriRuntime } from "./api/tauri";
@@ -25,6 +26,7 @@ import {
 import { NavFilter, Sidebar } from "./components/Sidebar";
 import { TaskDetailPanel } from "./components/TaskDetailPanel";
 import { TaskTable } from "./components/TaskTable";
+import { TelegramModal } from "./components/TelegramModal";
 import type {
   AppSettings,
   BrowserIntegrationStatus,
@@ -32,6 +34,7 @@ import type {
   DownloadTask,
   GlobalTelemetry,
   MediaToolchainStatus,
+  TelegramStatus,
 } from "./types/download";
 import { formatSpeedZero } from "./utils/format";
 
@@ -54,6 +57,12 @@ const DEFAULT_SETTINGS: AppSettings = {
   mediaDefaultQuality: "best",
   ytdlpPath: "",
   ffmpegPath: "",
+  tgApiId: 0,
+  tgApiHash: "",
+  tgProxyUrl: "",
+  tgDcPoolSize: 4,
+  tgThreads: 4,
+  tgUseTakeout: true,
 };
 
 const DEFAULT_MEDIA_TOOLCHAIN: MediaToolchainStatus = {
@@ -63,6 +72,20 @@ const DEFAULT_MEDIA_TOOLCHAIN: MediaToolchainStatus = {
   ffmpegFound: false,
   ffmpegPath: null,
   ffmpegVersion: null,
+};
+
+const DEFAULT_TG_STATUS: TelegramStatus = {
+  configured: false,
+  connected: false,
+  authorized: false,
+  userId: null,
+  username: null,
+  displayName: null,
+  phone: null,
+  homeDc: 2,
+  poolSize: 4,
+  proxyUrl: "",
+  useTakeout: true,
 };
 
 const DEFAULT_TELEMETRY: GlobalTelemetry = {
@@ -347,7 +370,11 @@ export function App() {
     inTauri ? new Set() : new Set(["preview-1"])
   );
   const [showExtensionPanel, setShowExtensionPanel] = useState(true);
-  const [newTaskMode, setNewTaskMode] = useState<"http" | "media" | "magnet" | null>(null);
+  const [newTaskMode, setNewTaskMode] = useState<
+    "http" | "media" | "magnet" | "telegram" | null
+  >(null);
+  const [showTelegramModal, setShowTelegramModal] = useState(false);
+  const [tgStatus, setTgStatus] = useState<TelegramStatus>(DEFAULT_TG_STATUS);
   const [showSettings, setShowSettings] = useState(false);
   const [fileSelectTask, setFileSelectTask] = useState<DownloadTask | null>(null);
   const [refreshTask, setRefreshTask] = useState<DownloadTask | null>(null);
@@ -385,6 +412,7 @@ export function App() {
     api.getSettings().then(setSettings).catch(() => {});
     api.getBrowserIntegrationStatus().then(setIntegration).catch(() => {});
     api.getMediaToolchainStatus().then(setMediaToolchain).catch(() => {});
+    api.tgGetStatus().then(setTgStatus).catch(() => {});
     refreshAll();
 
     const timer = setInterval(refreshAll, 1000);
@@ -421,6 +449,7 @@ export function App() {
       completed: tasks.filter((t) => t.status === "completed").length,
       media: tasks.filter((t) => t.kind === "media").length,
       bt: tasks.filter((t) => t.kind === "magnet" || t.kind === "torrent").length,
+      telegram: tasks.filter((t) => t.kind === "telegram").length,
     }),
     [tasks]
   );
@@ -439,6 +468,7 @@ export function App() {
       if (activeFilter === "completed" && t.status !== "completed") return false;
       if (activeFilter === "media" && t.kind !== "media") return false;
       if (activeFilter === "bt" && t.kind !== "magnet" && t.kind !== "torrent") return false;
+      if (activeFilter === "telegram" && t.kind !== "telegram") return false;
       if (q && !t.name.toLowerCase().includes(q) && !t.url.toLowerCase().includes(q)) {
         return false;
       }
@@ -595,7 +625,7 @@ export function App() {
           </div>
         </div>
         <div className="text-[11.5px] text-[#6d7d99]">
-          多线程动态工作窃取 · 在线音视频 (yt-dlp) · 磁力/BT · Manifest V3
+          多线程动态工作窃取 · 在线音视频 (yt-dlp) · 磁力/BT · Telegram MTProto · Manifest V3
         </div>
       </header>
 
@@ -628,6 +658,25 @@ export function App() {
           >
             <Magnet className="w-4 h-4 text-[#9fb2cf]" />
             磁力链接
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowTelegramModal(true)}
+            className="h-9 px-3.5 rounded-lg bg-[#182030] hover:bg-[#202b40] border border-[#28354e] text-[13px] font-medium text-[#e6edf3] inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+            title={
+              tgStatus.authorized
+                ? `Telegram 已登录 (${tgStatus.displayName || tgStatus.username || "账号"})`
+                : "点击配置代理并扫码登录 Telegram"
+            }
+          >
+            <Send className="w-3.5 h-3.5 text-sky-400" />
+            <span>Telegram</span>
+            <span
+              className={`w-1.5 h-1.5 rounded-full ${
+                tgStatus.authorized ? "bg-emerald-400" : "bg-slate-500"
+              }`}
+            />
           </button>
 
           <button
@@ -816,6 +865,9 @@ export function App() {
           defaultQuality={settings.mediaDefaultQuality}
           mediaToolchain={mediaToolchain}
           onInstallYtdlp={handleInstallYtdlp}
+          defaultTgThreads={settings.tgThreads || 4}
+          tgAuthorized={tgStatus.authorized}
+          onOpenTelegramLogin={() => setShowTelegramModal(true)}
           onClose={() => setNewTaskMode(null)}
           onSubmitHttp={async (payload) => {
             if (!inTauri) {
@@ -853,6 +905,26 @@ export function App() {
             await refreshAll();
             showToast(`已导入种子: ${task.name}`);
           }}
+          onSubmitTelegram={async (payload) => {
+            if (!inTauri) {
+              showToast("预览模式：已解析并创建 Telegram 多线程下载任务");
+              return;
+            }
+            const created = await api.addTelegramTasks(payload);
+            if (created[0]) setSelectedTaskId(created[0].id);
+            await refreshAll();
+            showToast(`已创建 ${created.length} 个 Telegram 多线程下载任务`);
+          }}
+        />
+      )}
+
+      {showTelegramModal && (
+        <TelegramModal
+          settings={settings}
+          status={tgStatus}
+          onSaveSettings={handleUpdateSettings}
+          onStatusUpdated={setTgStatus}
+          onClose={() => setShowTelegramModal(false)}
         />
       )}
 

@@ -234,8 +234,10 @@ export const TaskDetailPanel: React.FC<TaskDetailPanelProps> = ({
 
               {/* 底部指标摘要 */}
               <div className="text-[12px] text-[#98a8c2] tabular-nums">
-                {task.kind === "http"
-                  ? `${task.activeThreads > 0 ? task.activeThreads : task.threads} 活跃线程`
+                {task.kind === "http" || task.kind === "telegram"
+                  ? `${task.activeThreads > 0 ? task.activeThreads : task.threads} 活跃线程${
+                      task.kind === "telegram" && task.etag ? ` (${task.etag})` : ""
+                    }`
                   : task.kind === "media"
                   ? `yt-dlp · ${formatMediaSiteLabel(task.mediaSite)} · ${formatMediaQualityLabel(
                       task.mediaFormat,
@@ -243,7 +245,7 @@ export const TaskDetailPanel: React.FC<TaskDetailPanelProps> = ({
                     )}`
                   : `${task.peers} 活跃节点`}
                 <span className="mx-2 text-[#3c4a63]">|</span>
-                分块大小: {settings.blockSizeMb}MB
+                分块大小: {task.kind === "telegram" ? "512KB" : `${settings.blockSizeMb}MB`}
                 <span className="mx-2 text-[#3c4a63]">|</span>
                 异步磁盘写入:{" "}
                 {formatSpeedZero(
@@ -407,15 +409,22 @@ export const TaskDetailPanel: React.FC<TaskDetailPanelProps> = ({
       {/* Tab 3: 文件列表（支持 HTTP / 在线音视频 / BT 文件勾选与边下边播） */}
       {activeTab === "files" && (
         <div className="rounded-xl bg-[#131925] border border-[#222c40] p-4 flex-1 min-h-0 overflow-y-auto">
-          {task.kind === "http" ? (
+          {task.kind === "http" || task.kind === "telegram" ? (
             <div className="space-y-2.5 text-[12.5px]">
               <div className="flex items-center gap-2 text-[#e6edf3]">
                 <HardDrive className="w-4 h-4 text-blue-400" />
                 <span className="font-medium">{task.savePath}</span>
               </div>
               <div className="grid grid-cols-2 gap-2 text-[#8d9cb5] pt-1">
-                <div>支持断点续传: {task.supportsRange ? "是 (Range 206)" : "否 (单流)"}</div>
-                <div>ETag: {task.etag || "--"}</div>
+                <div>
+                  协议模式:{" "}
+                  {task.kind === "telegram"
+                    ? `Telegram MTProto 多 DC 并发 (${task.etag || "DC"})`
+                    : task.supportsRange
+                    ? "HTTP Range 206 断点续传"
+                    : "HTTP 单流"}
+                </div>
+                <div>{task.kind === "telegram" ? `数据中心: ${task.etag || "--"}` : `ETag: ${task.etag || "--"}`}</div>
                 <div>Last-Modified: {task.lastModified || "--"}</div>
                 <div className="truncate" title={task.url}>
                   源地址: {task.url}
@@ -495,6 +504,8 @@ export const TaskDetailPanel: React.FC<TaskDetailPanelProps> = ({
                 ? "HTTP 多线程任务不使用 BitTorrent Tracker。"
                 : task.kind === "media"
                 ? "在线音视频任务由 yt-dlp + FFmpeg 引擎解析并下载。"
+                : task.kind === "telegram"
+                ? "Telegram MTProto 任务通过多 DC 并发连接下载，不使用 BitTorrent Tracker。"
                 : "当前种子主要通过 DHT / PEX 发现节点，暂无显式 Tracker 条目。"}
             </div>
           ) : (

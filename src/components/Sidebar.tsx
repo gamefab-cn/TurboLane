@@ -6,10 +6,11 @@ import {
   List,
   Magnet,
   Puzzle,
+  Send,
 } from "lucide-react";
 import type { GlobalTelemetry } from "../types/download";
 
-export type NavFilter = "all" | "downloading" | "completed" | "media" | "bt";
+export type NavFilter = "all" | "downloading" | "completed" | "media" | "bt" | "telegram";
 
 interface SidebarProps {
   activeFilter: NavFilter;
@@ -22,6 +23,7 @@ interface SidebarProps {
     completed: number;
     media: number;
     bt: number;
+    telegram: number;
   };
   telemetry: GlobalTelemetry;
 }
@@ -69,6 +71,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
       label: "磁力/BT",
       icon: <Magnet className="w-4 h-4" />,
       count: counts.bt,
+    },
+    {
+      id: "telegram",
+      label: "Telegram",
+      icon: <Send className="w-4 h-4 text-sky-400" />,
+      count: counts.telegram,
     },
   ];
 

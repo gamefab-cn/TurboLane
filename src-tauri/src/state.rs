@@ -5,9 +5,11 @@ use crate::core::disk_io::{unique_path_if_needed, DiskIoEngine};
 use crate::core::http_engine::HttpEngine;
 use crate::core::media_engine::{detect_media_site, validate_format_selector, MediaEngine};
 use crate::core::rate_limiter::RateLimiter;
+use crate::core::tg_engine::{parse_tg_links, TgEngine};
 use crate::core::{
     normalize_info_hash, resolve_safe_path, sanitize_filename, AppSettings, ChunkCellState,
     DownloadTask, GlobalTelemetry, MediaProbeResult, MediaToolchainStatus, TaskKind, TaskStatus,
+    TelegramAuthStepResult, TelegramQrLoginState, TelegramStatus,
 };
 use crate::db::Database;
 use base64::Engine as _;
@@ -18,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use tokio::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-/// 全局应用核心状态（持有任务表、缓冲池、限速器、HTTP/BT/音视频引擎与 SQLite）
+/// 全局应用核心状态（持有任务表、缓冲池、限速器、HTTP/BT/音视频/Telegram 引擎与 SQLite）
 pub struct AppState {
     pub db: Database,
     pub disk_io: DiskIoEngine,
@@ -27,6 +29,7 @@ pub struct AppState {
     pub http_engine: Arc<HttpEngine>,
     pub bt_engine: Arc<BtEngine>,
     pub media_engine: Arc<MediaEngine>,
+    pub tg_engine: Arc<TgEngine>,
     pub tasks: Arc<Mutex<HashMap<String, DownloadTask>>>,
     pub cancellations: Arc<Mutex<HashMap<String, CancellationToken>>>,
     /// 仅保存在内存中的在线视频 Cookie（不落盘 SQLite，保障隐私安全）
@@ -58,7 +61,13 @@ impl AppState {
             db.clone(),
         ));
         let bt_engine = Arc::new(BtEngine::new(PathBuf::from(&settings.download_dir), db.clone()));
-        let media_engine = Arc::new(MediaEngine::new(data_dir, db.clone()));
+        let media_engine = Arc::new(MediaEngine::new(data_dir.clone(), db.clone()));
+        let tg_engine = Arc::new(TgEngine::new(
+            data_dir.join("telegram_session.json"),
+            buffer_pool.clone(),
+            rate_limiter.clone(),
+            db.clone(),
+        ));
 
         let loaded = db.load_all_tasks().unwrap_or_default();
         let mut map = HashMap::new();
@@ -74,6 +83,7 @@ impl AppState {
             http_engine,
             bt_engine,
             media_engine,
+            tg_engine,
             tasks: Arc::new(Mutex::new(map)),
             cancellations: Arc::new(Mutex::new(HashMap::new())),
             media_cookies: Arc::new(Mutex::new(HashMap::new())),
@@ -738,6 +748,143 @@ impl AppState {
             .await
     }
 
+    /// 解析单条或多条 Telegram 链接（支持公开/私有/受限频道、话题与范围批量）并创建多线程下载任务
+    pub async fn add_telegram_tasks(
+        self: &Arc<Self>,
+        raw_links: String,
+        save_dir: Option<String>,
+        threads: Option<u32>,
+        expand_album: bool,
+    ) -> Result<Vec<DownloadTask>, String> {
+        let targets = parse_tg_links(&raw_links);
+        if targets.is_empty() {
+            return Err("未识别到有效的 Telegram 链接（支持 https://t.me/<频道>/<消息ID> 或 https://t.me/c/<私有频道ID>/<消息ID>）".to_string());
+        }
+
+        let settings = self.settings.lock().unwrap().clone();
+        let target_dir = PathBuf::from(
+            save_dir
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| settings.download_dir.clone()),
+        );
+        let thread_count = threads.unwrap_or(settings.tg_threads).clamp(1, 16);
+
+        let mut created = Vec::new();
+        let mut seen_urls = std::collections::HashSet::new();
+
+        for target in targets {
+            let media_list = self
+                .tg_engine
+                .resolve_link_media(&settings, &target, expand_album)
+                .await?;
+
+            for media in media_list {
+                if !seen_urls.insert(media.canonical_url.clone()) {
+                    continue;
+                }
+                let safe_name = sanitize_filename(&media.filename);
+                let safe_path = resolve_safe_path(&target_dir, &safe_name)?;
+                let final_path = unique_path_if_needed(&safe_path);
+                let final_name = final_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or(safe_name);
+
+                let now = chrono::Utc::now().timestamp();
+                let task_id = uuid::Uuid::new_v4().to_string();
+                let task = DownloadTask {
+                    id: task_id.clone(),
+                    kind: TaskKind::Telegram,
+                    name: final_name,
+                    url: media.canonical_url,
+                    save_dir: target_dir.to_string_lossy().to_string(),
+                    save_path: final_path.to_string_lossy().to_string(),
+                    total_size: media.total_size,
+                    downloaded_size: 0,
+                    uploaded_size: 0,
+                    download_speed: 0,
+                    upload_speed: 0,
+                    disk_write_speed: 0,
+                    eta_seconds: None,
+                    status: TaskStatus::Queued,
+                    error_message: None,
+                    threads: thread_count,
+                    active_threads: 0,
+                    supports_range: true,
+                    etag: Some(format!("DC{}", media.dc_id)),
+                    last_modified: None,
+                    headers: HashMap::new(),
+                    segments: Vec::new(),
+                    chunk_map: vec![ChunkCellState::Pending; 100],
+                    speed_history: Vec::new(),
+                    buffered_bytes: 0,
+                    info_hash: None,
+                    is_private: false,
+                    sequential: false,
+                    peers: 0,
+                    seeds: 0,
+                    files: Vec::new(),
+                    trackers: Vec::new(),
+                    media_site: None,
+                    media_format: None,
+                    media_audio_only: false,
+                    media_thumbnail: None,
+                    media_duration: None,
+                    media_formats: Vec::new(),
+                    created_at: now,
+                    updated_at: now,
+                };
+
+                self.db.upsert_task(&task)?;
+                self.tasks
+                    .lock()
+                    .unwrap()
+                    .insert(task_id.clone(), task.clone());
+
+                self.spawn_tg_runner(task_id);
+                created.push(task);
+            }
+        }
+
+        if created.is_empty() {
+            return Err("所选 Telegram 链接中未包含可下载的媒体文件".to_string());
+        }
+
+        Ok(created)
+    }
+
+    pub async fn tg_get_status(&self) -> TelegramStatus {
+        let settings = self.get_settings();
+        self.tg_engine.get_status(&settings).await
+    }
+
+    pub async fn tg_poll_qr_login(&self) -> Result<TelegramQrLoginState, String> {
+        let settings = self.get_settings();
+        self.tg_engine.poll_qr_login(&settings).await
+    }
+
+    pub async fn tg_request_phone_code(&self, phone: &str) -> Result<TelegramAuthStepResult, String> {
+        let settings = self.get_settings();
+        self.tg_engine.request_phone_code(&settings, phone).await
+    }
+
+    pub async fn tg_submit_phone_code(&self, code: &str) -> Result<TelegramAuthStepResult, String> {
+        let settings = self.get_settings();
+        self.tg_engine.submit_phone_code(&settings, code).await
+    }
+
+    pub async fn tg_submit_2fa_password(
+        &self,
+        password: &str,
+    ) -> Result<TelegramAuthStepResult, String> {
+        let settings = self.get_settings();
+        self.tg_engine.submit_2fa_password(&settings, password).await
+    }
+
+    pub async fn tg_logout(&self) -> Result<(), String> {
+        self.tg_engine.logout().await
+    }
+
     pub async fn pause_task(&self, task_id: &str) -> Result<(), String> {
         let kind = {
             let guard = self.tasks.lock().unwrap();
@@ -748,7 +895,7 @@ impl AppState {
         };
 
         match kind {
-            TaskKind::Http | TaskKind::Media => {
+            TaskKind::Http | TaskKind::Media | TaskKind::Telegram => {
                 if let Some(tok) = self.cancellations.lock().unwrap().remove(task_id) {
                     tok.cancel();
                 }
@@ -811,6 +958,9 @@ impl AppState {
             TaskKind::Media => {
                 self.spawn_media_runner(task_id.to_string());
             }
+            TaskKind::Telegram => {
+                self.spawn_tg_runner(task_id.to_string());
+            }
             TaskKind::Magnet | TaskKind::Torrent => {
                 self.bt_engine.resume_task(task_id).await?;
                 let mut guard = self.tasks.lock().unwrap();
@@ -857,6 +1007,7 @@ impl AppState {
         self.db.upsert_task(&updated)?;
         match kind {
             TaskKind::Media => self.spawn_media_runner(task_id.to_string()),
+            TaskKind::Telegram => self.spawn_tg_runner(task_id.to_string()),
             _ => self.spawn_http_runner(task_id.to_string()),
         }
         Ok(())
@@ -870,7 +1021,7 @@ impl AppState {
         let removed = self.tasks.lock().unwrap().remove(task_id);
         if let Some(task) = removed {
             match task.kind {
-                TaskKind::Http => {
+                TaskKind::Http | TaskKind::Telegram => {
                     if delete_files {
                         let _ = std::fs::remove_file(&task.save_path);
                     }
@@ -965,6 +1116,27 @@ impl AppState {
                     cancel,
                 )
                 .await;
+            cancellations.lock().unwrap().remove(&tid);
+        });
+    }
+
+    fn spawn_tg_runner(self: &Arc<Self>, task_id: String) {
+        let cancel = CancellationToken::new();
+        {
+            let mut map = self.cancellations.lock().unwrap();
+            if let Some(old) = map.insert(task_id.clone(), cancel.clone()) {
+                old.cancel();
+            }
+        }
+
+        let engine = self.tg_engine.clone();
+        let settings = self.get_settings();
+        let tasks = self.tasks.clone();
+        let cancellations = self.cancellations.clone();
+        let tid = task_id.clone();
+
+        tokio::spawn(async move {
+            engine.run_task(tid.clone(), settings, tasks, cancel).await;
             cancellations.lock().unwrap().remove(&tid);
         });
     }
@@ -1230,6 +1402,32 @@ impl AppState {
                         resp_type: "TASK_ADDED".to_string(),
                         message: Some(format!("已导入种子任务: {}", task.name)),
                         data: Some(serde_json::json!({ "taskId": task.id })),
+                    },
+                    Err(e) => NativeResponse {
+                        ok: false,
+                        resp_type: "ERROR".to_string(),
+                        message: Some(e),
+                        data: None,
+                    },
+                }
+            }
+            "telegram" => {
+                let Some(url) = p.url else {
+                    return NativeResponse {
+                        ok: false,
+                        resp_type: "ERROR".to_string(),
+                        message: Some("Telegram 任务缺少链接".to_string()),
+                        data: None,
+                    };
+                };
+                match self.add_telegram_tasks(url, None, None, true).await {
+                    Ok(list) => NativeResponse {
+                        ok: true,
+                        resp_type: "TASK_ADDED".to_string(),
+                        message: Some(format!("已创建 {} 个 Telegram 下载任务", list.len())),
+                        data: Some(serde_json::json!({
+                            "taskIds": list.iter().map(|t| t.id.clone()).collect::<Vec<_>>()
+                        })),
                     },
                     Err(e) => NativeResponse {
                         ok: false,
