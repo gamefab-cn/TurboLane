@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { Check, Download, Film, Link2, Loader2 } from "lucide-react";
+import { Check, Copy, Download, Film, FolderOpen, Link2, Loader2 } from "lucide-react";
 import type {
   AppSettings,
   BrowserIntegrationStatus,
@@ -15,6 +15,7 @@ interface ExtensionPanelProps {
     browser: "chrome" | "edge" | "brave" | "firefox",
     customExtensionId?: string
   ) => Promise<void>;
+  onOpenExtensionDir: () => Promise<void>;
   onRegisterProtocols: () => Promise<void>;
   onInstallYtdlp: () => Promise<void>;
   onToggleSetting: (
@@ -28,11 +29,14 @@ export const ExtensionPanel: React.FC<ExtensionPanelProps> = ({
   mediaToolchain,
   settings,
   onInstallBrowser,
+  onOpenExtensionDir,
   onRegisterProtocols,
   onInstallYtdlp,
   onToggleSetting,
 }) => {
   const [installing, setInstalling] = useState<string | null>(null);
+  const [openingDir, setOpeningDir] = useState(false);
+  const [copiedPath, setCopiedPath] = useState(false);
   const [registering, setRegistering] = useState(false);
   const [installingYtdlp, setInstallingYtdlp] = useState(false);
   const [customExtId, setCustomExtId] = useState("");
@@ -78,6 +82,22 @@ export const ExtensionPanel: React.FC<ExtensionPanelProps> = ({
     }
   };
 
+  const handleOpenDir = async () => {
+    setOpeningDir(true);
+    try {
+      await onOpenExtensionDir();
+    } finally {
+      setOpeningDir(false);
+    }
+  };
+
+  const handleCopyPath = () => {
+    if (!status.extensionDir) return;
+    navigator.clipboard?.writeText(status.extensionDir).catch(() => {});
+    setCopiedPath(true);
+    setTimeout(() => setCopiedPath(false), 1800);
+  };
+
   const handleRegister = async () => {
     setRegistering(true);
     try {
@@ -102,11 +122,11 @@ export const ExtensionPanel: React.FC<ExtensionPanelProps> = ({
         <div className="mb-4">
           <h2 className="text-[15px] font-semibold text-[#e6edf3]">浏览器扩展</h2>
           <p className="text-[12px] text-[#7c8ba4] mt-1">
-            一键安装扩展、音视频侦测与接管
+            注册通信桥并加载离线扩展目录
           </p>
         </div>
 
-        {/* 浏览器一键安装卡片列表 */}
+        {/* 浏览器一键注册卡片列表 */}
         <div className="space-y-2.5">
           {browsers.map((b) => (
             <div
@@ -123,11 +143,15 @@ export const ExtensionPanel: React.FC<ExtensionPanelProps> = ({
               {b.installed ? (
                 <button
                   type="button"
+                  disabled={installing === b.id}
                   onClick={() => handleInstall(b.id)}
-                  title="点击重新注册并更新离线扩展"
-                  className="px-2.5 py-1 rounded-md text-[11.5px] font-medium bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 hover:bg-emerald-500/25 shrink-0 cursor-pointer"
+                  title="Native Host 已注册；点击可刷新离线扩展并自动打开目录"
+                  className="px-2 py-1 rounded-md text-[11px] font-medium bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 hover:bg-emerald-500/25 shrink-0 inline-flex items-center gap-1 cursor-pointer"
                 >
-                  已安装
+                  {installing === b.id && (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  )}
+                  Host 已注册
                 </button>
               ) : (
                 <button
@@ -139,15 +163,62 @@ export const ExtensionPanel: React.FC<ExtensionPanelProps> = ({
                   {installing === b.id && (
                     <Loader2 className="w-3 h-3 animate-spin" />
                   )}
-                  点击安装
+                  注册并打开
                 </button>
               )}
             </div>
           ))}
         </div>
 
+        {/* 离线扩展目录与两步加载指引（Chromium/Brave 禁止静默注入未上架扩展，需手动选择一次目录） */}
+        <div className="mt-3 rounded-xl bg-[#131a28] border border-[#222e45] p-2.5 space-y-2">
+          <div className="flex items-center justify-between text-[11.5px]">
+            <span className="font-medium text-[#cbd5e1]">离线扩展目录</span>
+            <span className="text-[10.5px] text-[#6d7d99]">未打包加载</span>
+          </div>
+          {status.extensionDir && (
+            <div
+              title={status.extensionDir}
+              className="px-2 py-1 rounded bg-[#0e1420] border border-[#1d273b] text-[10.5px] font-mono text-[#93a8c8] truncate select-text"
+            >
+              {status.extensionDir}
+            </div>
+          )}
+          <div className="grid grid-cols-2 gap-1.5">
+            <button
+              type="button"
+              disabled={openingDir}
+              onClick={handleOpenDir}
+              className="py-1.5 px-2 rounded-lg bg-[#1a253b] hover:bg-[#22314f] border border-[#2c3d5e] text-[11.5px] font-medium text-[#d8e6fc] inline-flex items-center justify-center gap-1 cursor-pointer"
+            >
+              {openingDir ? (
+                <Loader2 className="w-3 h-3 animate-spin" />
+              ) : (
+                <FolderOpen className="w-3.5 h-3.5 text-blue-400" />
+              )}
+              打开目录
+            </button>
+            <button
+              type="button"
+              onClick={handleCopyPath}
+              disabled={!status.extensionDir}
+              className="py-1.5 px-2 rounded-lg bg-[#161e2e] hover:bg-[#1e2940] border border-[#26344f] text-[11.5px] font-medium text-[#cbd5e1] inline-flex items-center justify-center gap-1 cursor-pointer disabled:opacity-50"
+            >
+              {copiedPath ? (
+                <Check className="w-3.5 h-3.5 text-emerald-400" />
+              ) : (
+                <Copy className="w-3.5 h-3.5 text-[#8da2c2]" />
+              )}
+              {copiedPath ? "已复制" : "复制路径"}
+            </button>
+          </div>
+          <div className="text-[10.5px] text-[#7c8ba4] leading-relaxed">
+            在浏览器扩展页开启「开发者模式」→ 点击「加载未打包的扩展程序」→ 选择上方目录即可。
+          </div>
+        </div>
+
         {/* 可选：手动补充自定义扩展 ID（默认已内置固定扩展 ID，无需填写） */}
-        <div className="mt-3">
+        <div className="mt-2.5">
           <input
             type="text"
             value={customExtId}

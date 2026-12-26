@@ -230,6 +230,7 @@ pub fn run() {
             commands::install_browser_extension,
             commands::register_system_protocols,
             commands::extract_extension_bundle,
+            commands::open_extension_directory,
         ])
         .run(tauri::generate_context!())
         .expect("error while running TurboLane desktop application");

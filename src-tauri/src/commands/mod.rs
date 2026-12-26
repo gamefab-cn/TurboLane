@@ -213,10 +213,17 @@ pub fn get_browser_integration_status(
 
 #[tauri::command]
 pub fn install_browser_extension(
+    app: tauri::AppHandle,
     browser: String,
     custom_extension_id: Option<String>,
 ) -> Result<String, String> {
-    installer::install_browser_integration(&browser, custom_extension_id.as_deref())
+    use tauri::Manager;
+    let res_dir = app.path().resource_dir().ok();
+    installer::install_browser_integration(
+        &browser,
+        custom_extension_id.as_deref(),
+        res_dir.as_deref(),
+    )
 }
 
 #[tauri::command]
@@ -225,7 +232,17 @@ pub fn register_system_protocols() -> Result<String, String> {
 }
 
 #[tauri::command]
-pub fn extract_extension_bundle() -> Result<String, String> {
-    let dir = installer::extract_extension_to_user_dir()?;
+pub fn extract_extension_bundle(app: tauri::AppHandle) -> Result<String, String> {
+    use tauri::Manager;
+    let res_dir = app.path().resource_dir().ok();
+    let dir = installer::extract_extension_to_user_dir(res_dir.as_deref())?;
+    Ok(dir.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub fn open_extension_directory(app: tauri::AppHandle) -> Result<String, String> {
+    use tauri::Manager;
+    let res_dir = app.path().resource_dir().ok();
+    let dir = installer::open_extension_directory(res_dir.as_deref())?;
     Ok(dir.to_string_lossy().to_string())
 }

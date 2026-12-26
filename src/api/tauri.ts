@@ -198,4 +198,8 @@ export const api = {
   extractExtensionBundle(): Promise<string> {
     return invoke<string>("extract_extension_bundle");
   },
+
+  openExtensionDirectory(): Promise<string> {
+    return invoke<string>("open_extension_directory");
+  },
 };

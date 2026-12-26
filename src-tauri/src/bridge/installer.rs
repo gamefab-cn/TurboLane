@@ -19,14 +19,26 @@ pub fn user_extension_dir() -> PathBuf {
         .join("extension")
 }
 
-/// 定位内置扩展源目录（优先从打包后的 Tauri resources 目录查找，开发态回退到 browser-extension/dist）
-pub fn locate_bundled_extension_source() -> Option<PathBuf> {
+/// 定位内置扩展源目录（优先使用 Tauri resource_dir，其次按 exe 相对路径及开发目录回退）
+pub fn locate_bundled_extension_source(resource_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(res_dir) = resource_dir {
+        let res_candidates = [
+            res_dir.join("resources").join("extension"),
+            res_dir.join("extension"),
+        ];
+        for c in res_candidates {
+            if c.join("manifest.json").exists() {
+                return Some(c);
+            }
+        }
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let candidates = [
                 dir.join("resources").join("extension"),
                 dir.join("../Resources/resources/extension"),
                 dir.join("../lib/TurboLane/resources/extension"),
+                dir.join("../lib/turbolane/resources/extension"),
                 dir.join("../../browser-extension/dist"),
                 dir.join("../../../browser-extension/dist"),
             ];
@@ -49,14 +61,51 @@ pub fn locate_bundled_extension_source() -> Option<PathBuf> {
     None
 }
 
-/// 将内置扩展资源复制到用户可访问目录，便于浏览器“加载已解压的扩展程序”
-pub fn extract_extension_to_user_dir() -> Result<PathBuf, String> {
+/// 将内置扩展资源复制到用户可访问目录，便于浏览器“加载未打包的扩展程序”
+pub fn extract_extension_to_user_dir(resource_dir: Option<&Path>) -> Result<PathBuf, String> {
     let dst = user_extension_dir();
-    if let Some(src) = locate_bundled_extension_source() {
+    if let Some(src) = locate_bundled_extension_source(resource_dir) {
         copy_dir_recursive(&src, &dst).map_err(|e| format!("释放扩展目录失败: {e}"))?;
-    } else {
-        std::fs::create_dir_all(&dst).map_err(|e| format!("创建扩展目录失败: {e}"))?;
+    } else if !dst.join("manifest.json").exists() {
+        return Err("未找到内置浏览器扩展资源（缺少 manifest.json），请重新安装完整安装包或运行 npm run build:extension".to_string());
     }
+    Ok(dst)
+}
+
+/// 在系统文件管理器中打开指定目录（Windows 资源管理器 / macOS Finder / Linux xdg-open）
+pub fn open_folder_in_file_manager(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(path)
+            .spawn()
+            .map_err(|e| format!("打开资源管理器失败: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(path)
+            .spawn()
+            .map_err(|e| format!("打开 Finder 失败: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(path)
+            .spawn()
+            .map_err(|e| format!("打开文件管理器失败: {e}"))?;
+        return Ok(());
+    }
+    #[allow(unreachable_code)]
+    Ok(())
+}
+
+/// 确保离线扩展已释放并立即在系统文件管理器中打开该目录
+pub fn open_extension_directory(resource_dir: Option<&Path>) -> Result<PathBuf, String> {
+    let dst = extract_extension_to_user_dir(resource_dir)?;
+    open_folder_in_file_manager(&dst)?;
     Ok(dst)
 }
 
@@ -252,13 +301,14 @@ fn which_exists(bin: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// 一键为指定浏览器（"chrome" | "edge" | "brave" | "firefox"）注册 Native Messaging Host 并释放内置扩展目录
+/// 一键为指定浏览器（"chrome" | "edge" | "brave" | "firefox"）注册 Native Messaging Host、释放并打开内置扩展目录
 pub fn install_browser_integration(
     browser: &str,
     custom_extension_id: Option<&str>,
+    resource_dir: Option<&Path>,
 ) -> Result<String, String> {
     let launcher = ensure_native_host_launcher()?;
-    let ext_dir = extract_extension_to_user_dir()?;
+    let ext_dir = extract_extension_to_user_dir(resource_dir)?;
     let is_firefox = browser.eq_ignore_ascii_case("firefox");
     let manifest_json = if is_firefox {
         build_firefox_manifest(&launcher)
@@ -348,9 +398,20 @@ pub fn install_browser_integration(
         }
     }
 
+    // 自动打开离线扩展目录，方便用户直接拖入或在浏览器「加载未打包的扩展程序」中选择
+    let _ = open_folder_in_file_manager(&ext_dir);
+
+    let ext_page_hint = match browser.to_ascii_lowercase().as_str() {
+        "brave" => "brave://extensions",
+        "edge" => "edge://extensions",
+        "firefox" => "about:debugging#/runtime/this-firefox",
+        _ => "chrome://extensions",
+    };
+
     Ok(format!(
-        "已为 {} 注册 Native Messaging Host！离线扩展已释放至: {}",
+        "已为 {} 注册 Native Host 并打开扩展目录！请在 {} 中开启开发者模式并加载: {}",
         browser.to_uppercase(),
+        ext_page_hint,
         ext_dir.display()
     ))
 }

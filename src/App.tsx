@@ -359,7 +359,7 @@ export function App() {
     setToast(msg);
     setTimeout(() => {
       setToast((prev) => (prev === msg ? null : prev));
-    }, 3800);
+    }, 5500);
   }, []);
 
   const refreshAll = useCallback(async () => {
@@ -508,6 +508,21 @@ export function App() {
       showToast(msg);
     } catch (e) {
       showToast(`安装失败: ${String(e)}`);
+    }
+  };
+
+  const handleOpenExtensionDir = async () => {
+    if (!inTauri) {
+      showToast("浏览器预览模式：将在桌面端打开离线扩展目录");
+      return;
+    }
+    try {
+      const dir = await api.openExtensionDirectory();
+      const nextStatus = await api.getBrowserIntegrationStatus();
+      setIntegration(nextStatus);
+      showToast(`已打开离线扩展目录: ${dir}`);
+    } catch (e) {
+      showToast(`打开扩展目录失败: ${String(e)}`);
     }
   };
 
@@ -760,6 +775,7 @@ export function App() {
             mediaToolchain={mediaToolchain}
             settings={settings}
             onInstallBrowser={handleInstallBrowser}
+            onOpenExtensionDir={handleOpenExtensionDir}
             onRegisterProtocols={handleRegisterProtocols}
             onInstallYtdlp={handleInstallYtdlp}
             onToggleSetting={(key, value) => {
