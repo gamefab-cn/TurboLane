@@ -88,7 +88,7 @@ impl BufferPool {
     /// 定时触发刷盘：每 500ms 扫描未满但已有数据的缓冲块并提交异步 I/O 队列
     fn spawn_periodic_flusher(&self) {
         let pool = self.clone();
-        tokio::spawn(async move {
+        let fut = async move {
             let mut ticker = tokio::time::interval(Duration::from_millis(500));
             loop {
                 ticker.tick().await;
@@ -108,7 +108,13 @@ impl BufferPool {
                     let _ = pool.flush_segment(&task_id, seg_id).await;
                 }
             }
-        });
+        };
+
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(fut);
+        } else {
+            tauri::async_runtime::spawn(fut);
+        }
     }
 
     /// 动态调整缓冲池参数

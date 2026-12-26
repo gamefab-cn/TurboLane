@@ -276,7 +276,7 @@ impl HttpEngine {
             .pool_max_idle_per_host(32)
             .redirect(reqwest::redirect::Policy::limited(10))
             .build()
-            .expect("failed to build reqwest client");
+            .unwrap_or_else(|_| Client::new());
         Self {
             client,
             buffer_pool,

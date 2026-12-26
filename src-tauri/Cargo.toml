@@ -36,6 +36,7 @@ dirs = "6"
 url = "2"
 hex = "0.4"
 data-encoding = "2"
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"

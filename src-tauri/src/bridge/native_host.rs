@@ -194,6 +194,13 @@ where
     F: Fn(NativeMessage) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = NativeResponse> + Send + 'static,
 {
+    let rt = tauri::async_runtime::handle();
+    let _guard = if tokio::runtime::Handle::try_current().is_ok() {
+        None
+    } else {
+        Some(rt.inner().enter())
+    };
+
     let path = ipc_endpoint();
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -229,6 +236,13 @@ where
     Fut: std::future::Future<Output = NativeResponse> + Send + 'static,
 {
     use tokio::net::windows::named_pipe::ServerOptions;
+
+    let rt = tauri::async_runtime::handle();
+    let _guard = if tokio::runtime::Handle::try_current().is_ok() {
+        None
+    } else {
+        Some(rt.inner().enter())
+    };
 
     let pipe_name = ipc_endpoint();
     let Ok(mut server) = ServerOptions::new()

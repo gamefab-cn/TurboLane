@@ -81,7 +81,7 @@ impl AppState {
 
     fn spawn_telemetry_loop(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
-        tokio::spawn(async move {
+        let fut = async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(1));
             loop {
                 ticker.tick().await;
@@ -100,7 +100,13 @@ impl AppState {
                     spark.remove(0);
                 }
             }
-        });
+        };
+
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(fut);
+        } else {
+            tauri::async_runtime::spawn(fut);
+        }
     }
 
     /// 列出所有任务（按创建时间倒序）
@@ -827,3 +833,27 @@ impl AppState {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bridge::native_host;
+
+    #[test]
+    fn test_app_state_and_ipc_initialize_on_sync_thread() {
+        // 模拟 Tauri v2 setup() 在主线程（非 Tokio 上下文）执行初始化，验证不会因缺少 Tokio reactor 而 panic 秒退
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::initialize(dir.path().to_path_buf()).unwrap();
+        assert!(state.list_tasks().is_empty());
+
+        let ipc_state = state.clone();
+        let started = native_host::spawn_ipc_server(move |msg| {
+            let st = ipc_state.clone();
+            async move { st.handle_ipc_message(msg).await }
+        });
+        assert!(started);
+    }
+}
+

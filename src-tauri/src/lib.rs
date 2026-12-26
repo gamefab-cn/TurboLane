@@ -47,7 +47,34 @@ fn parse_cli_launch_arg(arg: &str) -> Option<NativeMessage> {
     None
 }
 
+fn install_panic_logger() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Some(dir) = dirs::data_local_dir().or_else(dirs::config_dir) {
+            let log_dir = dir.join("TurboLane");
+            let _ = std::fs::create_dir_all(&log_dir);
+            let log_path = log_dir.join("crash.log");
+            let ts = chrono::Utc::now().to_rfc3339();
+            let entry = format!("[{ts}] PANIC: {info}\n");
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+            {
+                use std::io::Write;
+                let _ = file.write_all(entry.as_bytes());
+            }
+        }
+        prev(info);
+    }));
+}
+
 pub fn run() {
+    install_panic_logger();
+    // 显式安装 rustls 默认加密提供者，避免 ring 与 aws-lc-rs 共存时在 HTTPS/BT 阶段 panic
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
     let args: Vec<String> = std::env::args().collect();
 
     // 1. Native Messaging stdio 模式（由浏览器扩展拉起，不创建 GUI 窗口）
@@ -83,17 +110,22 @@ pub fn run() {
         }
     }
 
-    tracing_subscriber::fmt()
+    let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "turbolane=info".into()),
         )
-        .init();
+        .try_init();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .setup(move |app| {
+            // Tauri v2 setup() 运行在主线程（非 Tokio 上下文），必须先进入 Tauri 内置 Tokio 运行时，
+            // 否则 BufferPool / 遥测循环 / Named Pipe / Unix Socket 调用 tokio::spawn 或 IO 驱动会直接 panic 导致秒退
+            let rt_handle = tauri::async_runtime::handle();
+            let _tokio_guard = rt_handle.inner().enter();
+
             let data_dir = app
                 .path()
                 .app_data_dir()
