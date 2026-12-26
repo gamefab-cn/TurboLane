@@ -737,6 +737,17 @@ export function App() {
             onToggleCheckAll={handleToggleCheckAll}
             onOpenFileSelection={setFileSelectTask}
             onOpenRefreshLink={setRefreshTask}
+            onOpenTaskFolder={async (task) => {
+              if (!inTauri) {
+                showToast(`预览模式：打开目录 ${task.saveDir}`);
+                return;
+              }
+              try {
+                await api.openTaskFolder(task.id);
+              } catch (e) {
+                showToast(`打开文件夹失败: ${String(e)}`);
+              }
+            }}
             onDeleteTask={async (task) => {
               if (!inTauri) {
                 setTasks((prev) => prev.filter((t) => t.id !== task.id));
@@ -752,6 +763,17 @@ export function App() {
             task={selectedTask}
             telemetry={telemetry}
             settings={settings}
+            onOpenTaskFolder={async (task) => {
+              if (!inTauri) {
+                showToast(`预览模式：打开目录 ${task.saveDir}`);
+                return;
+              }
+              try {
+                await api.openTaskFolder(task.id);
+              } catch (e) {
+                showToast(`打开文件夹失败: ${String(e)}`);
+              }
+            }}
             onConfirmBtFiles={async (taskId, indices, seq) => {
               if (!inTauri) return;
               try {

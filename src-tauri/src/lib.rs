@@ -223,6 +223,7 @@ pub fn run() {
             commands::pause_task,
             commands::resume_task,
             commands::delete_task,
+            commands::open_task_folder,
             commands::refresh_task_link,
             commands::get_settings,
             commands::update_settings,

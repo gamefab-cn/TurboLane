@@ -6,6 +6,7 @@ import {
   FileCode2,
   Film,
   FolderCheck,
+  FolderOpen,
   HardDrive,
   Loader2,
   Magnet,
@@ -34,6 +35,7 @@ interface TaskTableProps {
   onToggleCheckAll: () => void;
   onOpenFileSelection: (task: DownloadTask) => void;
   onOpenRefreshLink: (task: DownloadTask) => void;
+  onOpenTaskFolder: (task: DownloadTask) => void;
   onDeleteTask: (task: DownloadTask) => void;
 }
 
@@ -153,6 +155,7 @@ export const TaskTable: React.FC<TaskTableProps> = ({
   onToggleCheckAll,
   onOpenFileSelection,
   onOpenRefreshLink,
+  onOpenTaskFolder,
   onDeleteTask,
 }) => {
   const allChecked = tasks.length > 0 && tasks.every((t) => checkedIds.has(t.id));
@@ -160,7 +163,7 @@ export const TaskTable: React.FC<TaskTableProps> = ({
   return (
     <div className="rounded-xl bg-[#131925] border border-[#222c40] overflow-hidden flex flex-col">
       {/* 表头 */}
-      <div className="grid grid-cols-[36px_minmax(190px,2.2fr)_88px_minmax(150px,1.5fr)_96px_118px_92px_36px] items-center px-3 py-2.5 text-[12px] font-medium text-[#7e8da8] border-b border-[#202a3d] bg-[#151c2a] select-none">
+      <div className="grid grid-cols-[36px_minmax(190px,2.2fr)_88px_minmax(150px,1.5fr)_96px_118px_92px_64px] items-center px-3 py-2.5 text-[12px] font-medium text-[#7e8da8] border-b border-[#202a3d] bg-[#151c2a] select-none">
         <div className="flex justify-center">
           <button
             type="button"
@@ -181,7 +184,7 @@ export const TaskTable: React.FC<TaskTableProps> = ({
         <div>速度</div>
         <div>状态 / 线程</div>
         <div>剩余时间</div>
-        <div />
+        <div className="text-right pr-1">操作</div>
       </div>
 
       {/* 任务行 */}
@@ -204,7 +207,7 @@ export const TaskTable: React.FC<TaskTableProps> = ({
               <div
                 key={task.id}
                 onClick={() => onSelectTask(task.id)}
-                className={`group grid grid-cols-[36px_minmax(190px,2.2fr)_88px_minmax(150px,1.5fr)_96px_118px_92px_36px] items-center px-3 py-3 text-[13px] transition-colors cursor-pointer ${
+                className={`group grid grid-cols-[36px_minmax(190px,2.2fr)_88px_minmax(150px,1.5fr)_96px_118px_92px_64px] items-center px-3 py-3 text-[13px] transition-colors cursor-pointer ${
                   isSelected
                     ? "bg-[#192438] shadow-[inset_0_0_0_1px_rgba(59,130,246,0.65)]"
                     : "hover:bg-[#171e2d]"
@@ -345,8 +348,23 @@ export const TaskTable: React.FC<TaskTableProps> = ({
                   {formatEta(task.etaSeconds, task.status)}
                 </div>
 
-                {/* 快捷删除 */}
-                <div className="flex justify-end">
+                {/* 快捷操作：打开所在文件夹 + 移除任务 */}
+                <div className="flex items-center justify-end gap-1">
+                  <button
+                    type="button"
+                    title="打开文件所在文件夹"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onOpenTaskFolder(task);
+                    }}
+                    className={`p-1 rounded hover:bg-blue-500/15 text-[#7a89a6] hover:text-blue-400 transition-all cursor-pointer ${
+                      task.status === "completed" || isSelected
+                        ? "opacity-100"
+                        : "opacity-0 group-hover:opacity-100"
+                    }`}
+                  >
+                    <FolderOpen className="w-3.5 h-3.5" />
+                  </button>
                   <button
                     type="button"
                     title="移除任务"

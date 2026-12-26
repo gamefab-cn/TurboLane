@@ -109,6 +109,49 @@ pub fn open_extension_directory(resource_dir: Option<&Path>) -> Result<PathBuf, 
     Ok(dst)
 }
 
+/// 在系统文件管理器中定位并选中指定文件；若路径为目录或文件尚未生成，则打开其所在文件夹
+pub fn reveal_in_file_manager(save_path: &str, save_dir: &str) -> Result<(), String> {
+    let file_path = PathBuf::from(save_path.trim());
+    let dir_path = PathBuf::from(save_dir.trim());
+
+    if !save_path.trim().is_empty() && file_path.is_file() {
+        #[cfg(target_os = "windows")]
+        {
+            let normalized = file_path.to_string_lossy().replace('/', "\\");
+            std::process::Command::new("explorer.exe")
+                .arg("/select,")
+                .arg(normalized)
+                .spawn()
+                .map_err(|e| format!("打开资源管理器并定位文件失败: {e}"))?;
+            return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            std::process::Command::new("open")
+                .arg("-R")
+                .arg(&file_path)
+                .spawn()
+                .map_err(|e| format!("在 Finder 中定位文件失败: {e}"))?;
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let target_dir = file_path.parent().unwrap_or(&dir_path);
+            return open_folder_in_file_manager(target_dir);
+        }
+    }
+
+    if !save_path.trim().is_empty() && file_path.is_dir() {
+        return open_folder_in_file_manager(&file_path);
+    }
+
+    if !save_dir.trim().is_empty() && dir_path.is_dir() {
+        return open_folder_in_file_manager(&dir_path);
+    }
+
+    Err("目标文件或保存目录不存在，可能已被移动或删除".to_string())
+}
+
 fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {

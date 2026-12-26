@@ -157,6 +157,10 @@ export const api = {
     return invoke<void>("delete_task", { taskId, deleteFiles });
   },
 
+  openTaskFolder(taskId: string): Promise<void> {
+    return invoke<void>("open_task_folder", { taskId });
+  },
+
   refreshTaskLink(params: {
     taskId: string;
     newUrl: string;

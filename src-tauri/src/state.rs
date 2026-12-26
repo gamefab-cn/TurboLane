@@ -889,6 +889,18 @@ impl AppState {
         Ok(())
     }
 
+    /// 打开指定下载任务的文件所在文件夹（文件存在时自动在资源管理器/Finder 中定位选中）
+    pub fn open_task_folder(&self, task_id: &str) -> Result<(), String> {
+        let (save_path, save_dir) = {
+            let guard = self.tasks.lock().unwrap();
+            let Some(task) = guard.get(task_id) else {
+                return Err("任务不存在".to_string());
+            };
+            (task.save_path.clone(), task.save_dir.clone())
+        };
+        crate::bridge::installer::reveal_in_file_manager(&save_path, &save_dir)
+    }
+
     pub fn get_settings(&self) -> AppSettings {
         self.settings.lock().unwrap().clone()
     }

@@ -3,6 +3,7 @@ import {
   Check,
   Copy,
   FileDown,
+  FolderOpen,
   HardDrive,
   Radio,
   ShieldCheck,
@@ -27,6 +28,7 @@ interface TaskDetailPanelProps {
   task: DownloadTask | null;
   telemetry: GlobalTelemetry;
   settings: AppSettings;
+  onOpenTaskFolder: (task: DownloadTask) => void;
   onConfirmBtFiles: (
     taskId: string,
     selectedIndices: number[],
@@ -58,6 +60,7 @@ export const TaskDetailPanel: React.FC<TaskDetailPanelProps> = ({
   task,
   telemetry,
   settings,
+  onOpenTaskFolder,
   onConfirmBtFiles,
 }) => {
   const [activeTab, setActiveTab] = useState<DetailTab>("chunks");
@@ -131,7 +134,7 @@ export const TaskDetailPanel: React.FC<TaskDetailPanelProps> = ({
   return (
     <div className="flex-1 min-h-0 flex flex-col pt-1">
       {/* 选中任务文件名标题 */}
-      <div className="flex items-center justify-between mb-2 px-0.5">
+      <div className="flex items-center justify-between gap-3 mb-2 px-0.5">
         <div className="flex items-center gap-2 min-w-0">
           <FileDown className="w-4 h-4 text-[#8fa1be] shrink-0" />
           <span className="text-[14px] font-semibold text-[#e6edf3] truncate">
@@ -144,8 +147,22 @@ export const TaskDetailPanel: React.FC<TaskDetailPanelProps> = ({
             </span>
           )}
         </div>
-        <div className="text-[12px] text-[#7c8ba4] truncate max-w-[340px]" title={task.savePath}>
-          保存至: {task.saveDir}
+        <div className="flex items-center gap-2 shrink-0">
+          <span
+            className="text-[12px] text-[#7c8ba4] truncate max-w-[260px]"
+            title={task.savePath}
+          >
+            保存至: {task.saveDir}
+          </span>
+          <button
+            type="button"
+            onClick={() => onOpenTaskFolder(task)}
+            title="打开文件所在文件夹"
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#182235] hover:bg-[#22314d] border border-[#2a3956] text-[11.5px] font-medium text-[#cfe0fb] transition-colors cursor-pointer"
+          >
+            <FolderOpen className="w-3.5 h-3.5 text-blue-400" />
+            打开文件夹
+          </button>
         </div>
       </div>
 

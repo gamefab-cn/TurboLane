@@ -179,6 +179,11 @@ pub async fn delete_task(
 }
 
 #[tauri::command]
+pub fn open_task_folder(state: State<'_, Arc<AppState>>, task_id: String) -> Result<(), String> {
+    state.open_task_folder(&task_id)
+}
+
+#[tauri::command]
 pub async fn refresh_task_link(
     state: State<'_, Arc<AppState>>,
     task_id: String,
