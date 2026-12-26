@@ -43,6 +43,43 @@ pub const TG_CHUNK_SIZE: u64 = 512 * 1024;
 pub const TG_BIG_FILE_THRESHOLD: u64 = 10 * 1024 * 1024;
 const FILE_MIGRATE_ERROR: i32 = 303;
 
+/// 默认内置 Telegram Desktop 开源客户端公开凭证（与 iyear/tdl 默认一致，用户免申请直接扫码登录）
+/// 可在编译期通过环境变量 `TURBOLANE_TG_API_ID` / `TURBOLANE_TG_API_HASH` 替换为专属应用凭证
+const FALLBACK_TG_API_ID: i32 = 2040;
+const FALLBACK_TG_API_HASH: &str = "b18441a1ff607e10a989891a5462e627";
+
+pub fn default_tg_api_credentials() -> (i32, &'static str) {
+    if let (Some(id_str), Some(hash)) = (
+        option_env!("TURBOLANE_TG_API_ID"),
+        option_env!("TURBOLANE_TG_API_HASH"),
+    ) {
+        let hash_trimmed = hash.trim();
+        if let Ok(id) = id_str.trim().parse::<i32>() {
+            if id > 0 && !hash_trimmed.is_empty() {
+                return (id, hash_trimmed);
+            }
+        }
+    }
+    (FALLBACK_TG_API_ID, FALLBACK_TG_API_HASH)
+}
+
+/// 解析实际生效的 Telegram API 凭证：用户填写自定义凭证时优先使用，留空时回退至内置默认凭证
+pub fn resolve_tg_api_credentials(settings: &AppSettings) -> Result<(i32, String), String> {
+    let custom_id = settings.tg_api_id;
+    let custom_hash = settings.tg_api_hash.trim();
+    if custom_id > 0 && !custom_hash.is_empty() {
+        return Ok((custom_id, custom_hash.to_string()));
+    }
+    if custom_id > 0 || !custom_hash.is_empty() {
+        return Err(
+            "自定义 Telegram API ID 与 API Hash 需同时填写；若使用内置凭证请将两项都留空"
+                .to_string(),
+        );
+    }
+    let (id, hash) = default_tg_api_credentials();
+    Ok((id, hash.to_string()))
+}
+
 #[derive(Serialize, Deserialize)]
 struct PersistedSession {
     home_dc: i32,
@@ -137,6 +174,13 @@ impl TgSessionStore {
         let info = g.peer_infos.get(&peer_id)?;
         let auth = info.auth()?;
         Some(PeerRef { id: peer_id, auth })
+    }
+
+    pub fn has_saved_session(&self) -> bool {
+        self.data
+            .lock()
+            .map(|g| g.dc_options.values().any(|dc| dc.auth_key.is_some()))
+            .unwrap_or(false)
     }
 }
 
@@ -709,9 +753,7 @@ impl TgEngine {
 
     /// 确保已按最新配置（`api_id` / `api_hash` / `proxy_url` / `dc_pool_size`）建立连接池
     async fn ensure_runtime(&self, settings: &AppSettings) -> Result<Arc<TgRuntime>, String> {
-        if settings.tg_api_id <= 0 || settings.tg_api_hash.trim().is_empty() {
-            return Err("请先在 Telegram 配置中填写有效的 API ID 与 API Hash（可从 https://my.telegram.org 获取）".to_string());
-        }
+        let (api_id, api_hash) = resolve_tg_api_credentials(settings)?;
 
         let proxy = settings.tg_proxy_url.trim().to_string();
         if !proxy.is_empty() && !proxy.to_ascii_lowercase().starts_with("socks5://") {
@@ -721,8 +763,8 @@ impl TgEngine {
         let pool_size = settings.tg_dc_pool_size.clamp(1, 8);
         let mut guard = self.runtime.lock().await;
         if let Some(rt) = guard.as_ref() {
-            if rt.api_id == settings.tg_api_id
-                && rt.api_hash == settings.tg_api_hash.trim()
+            if rt.api_id == api_id
+                && rt.api_hash == api_hash
                 && rt.proxy_url == proxy
                 && rt.pool_size == pool_size
             {
@@ -733,8 +775,8 @@ impl TgEngine {
 
         let rt = TgRuntime::spawn(
             self.session.clone(),
-            settings.tg_api_id,
-            settings.tg_api_hash.trim().to_string(),
+            api_id,
+            api_hash,
             proxy,
             pool_size,
         );
@@ -751,7 +793,7 @@ impl TgEngine {
 
     /// 查询当前 Telegram 登录与连接池状态
     pub async fn get_status(&self, settings: &AppSettings) -> TelegramStatus {
-        let configured = settings.tg_api_id > 0 && !settings.tg_api_hash.trim().is_empty();
+        let configured = resolve_tg_api_credentials(settings).is_ok();
         let base = TelegramStatus {
             configured,
             connected: false,
@@ -767,6 +809,13 @@ impl TgEngine {
         };
 
         if !configured {
+            return base;
+        }
+
+        // 未曾登录过且当前无活跃连接池时，不主动在启动阶段建立 MTProto 网络握手
+        //（避免尚未登录或尚未配置代理的用户启动时无谓等待超时）
+        let has_active_runtime = self.runtime.lock().await.is_some();
+        if !has_active_runtime && !self.session.has_saved_session() {
             return base;
         }
 
@@ -4005,6 +4054,32 @@ mod tests {
                 target_peer: "me".into(),
                 matched_rule: false
             }
+        );
+    }
+
+    #[test]
+    fn test_resolve_tg_api_credentials_fallback_and_override() {
+        let mut settings = AppSettings::default();
+        // 留空时自动回退到内置默认凭证
+        let (default_id, default_hash) = resolve_tg_api_credentials(&settings).unwrap();
+        assert!(default_id > 0);
+        assert!(!default_hash.is_empty());
+
+        // 仅填一项时返回明确错误
+        settings.tg_api_id = 12345;
+        settings.tg_api_hash.clear();
+        assert!(resolve_tg_api_credentials(&settings).is_err());
+
+        settings.tg_api_id = 0;
+        settings.tg_api_hash = "abcdef0123456789".into();
+        assert!(resolve_tg_api_credentials(&settings).is_err());
+
+        // 两项均填写时优先使用用户自定义凭证
+        settings.tg_api_id = 998877;
+        settings.tg_api_hash = "  custom_hash_value  ".into();
+        assert_eq!(
+            resolve_tg_api_credentials(&settings).unwrap(),
+            (998877, "custom_hash_value".to_string())
         );
     }
 }

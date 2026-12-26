@@ -1017,7 +1017,7 @@ export const SettingsModal: React.FC<{
   const [form, setForm] = useState<AppSettings>({ ...settings });
   const [saving, setSaving] = useState(false);
 
-  const [currentVersion, setCurrentVersion] = useState("0.2.2");
+  const [currentVersion, setCurrentVersion] = useState("0.2.3");
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [downloadingUpdate, setDownloadingUpdate] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);

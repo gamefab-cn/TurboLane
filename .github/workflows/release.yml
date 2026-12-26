@@ -135,6 +135,8 @@ jobs:
       - name: Build Tauri bundles (${{ matrix.target }})
         env:
           APPIMAGE_EXTRACT_AND_RUN: 1
+          TURBOLANE_TG_API_ID: ${{ secrets.TURBOLANE_TG_API_ID }}
+          TURBOLANE_TG_API_HASH: ${{ secrets.TURBOLANE_TG_API_HASH }}
         run: npx tauri build --target ${{ matrix.target }}
 
       - name: Fetch bundled yt-dlp & FFmpeg (${{ matrix.extra_target }})
@@ -143,6 +145,9 @@ jobs:
 
       - name: Build extra macOS target (${{ matrix.extra_target }})
         if: matrix.extra_target != ''
+        env:
+          TURBOLANE_TG_API_ID: ${{ secrets.TURBOLANE_TG_API_ID }}
+          TURBOLANE_TG_API_HASH: ${{ secrets.TURBOLANE_TG_API_HASH }}
         run: npx tauri build --target ${{ matrix.extra_target }}
 
       - name: Archive macOS .app bundles for direct download

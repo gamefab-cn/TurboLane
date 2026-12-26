@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   KeyRound,
   Loader2,
   LogOut,
@@ -34,6 +36,9 @@ export const TelegramModal: React.FC<TelegramModalProps> = ({
   const inTauri = isTauriRuntime();
   const [apiId, setApiId] = useState(settings.tgApiId ? String(settings.tgApiId) : "");
   const [apiHash, setApiHash] = useState(settings.tgApiHash || "");
+  const [showCustomApi, setShowCustomApi] = useState(
+    Boolean(settings.tgApiId && settings.tgApiHash)
+  );
   const [proxyUrl, setProxyUrl] = useState(settings.tgProxyUrl || "");
   const [dcPoolSize, setDcPoolSize] = useState(settings.tgDcPoolSize || 4);
   const [tgThreads, setTgThreads] = useState(settings.tgThreads || 4);
@@ -71,11 +76,18 @@ export const TelegramModal: React.FC<TelegramModalProps> = ({
     return () => stopPolling();
   }, []);
 
+  const hasCustomApi = Boolean(apiId.trim() && apiHash.trim());
+
   const persistTgConfig = async (): Promise<boolean> => {
-    const parsedId = Number.parseInt(apiId.trim(), 10);
-    if (!Number.isFinite(parsedId) || parsedId <= 0 || !apiHash.trim()) {
-      setError("请先填写有效的 Telegram API ID 与 API Hash（从 https://my.telegram.org 申请）");
-      return false;
+    const trimmedId = apiId.trim();
+    const trimmedHash = apiHash.trim();
+    let parsedId = 0;
+    if (trimmedId || trimmedHash) {
+      parsedId = Number.parseInt(trimmedId, 10);
+      if (!Number.isFinite(parsedId) || parsedId <= 0 || !trimmedHash) {
+        setError("自定义 API ID 与 API Hash 需同时填写；若使用内置凭证请将两项留空");
+        return false;
+      }
     }
     const cleanProxy = proxyUrl.trim();
     if (cleanProxy && !cleanProxy.toLowerCase().startsWith("socks5://")) {
@@ -86,7 +98,7 @@ export const TelegramModal: React.FC<TelegramModalProps> = ({
     await onSaveSettings({
       ...settings,
       tgApiId: parsedId,
-      tgApiHash: apiHash.trim(),
+      tgApiHash: trimmedHash,
       tgProxyUrl: cleanProxy,
       tgDcPoolSize: dcPoolSize,
       tgThreads: tgThreads,
@@ -327,38 +339,21 @@ export const TelegramModal: React.FC<TelegramModalProps> = ({
             )}
           </div>
 
-          {/* API 凭证 + 代理 + 多 DC 连接池参数 */}
+          {/* 代理 + 多 DC 连接池 + 可选自定义 API 凭证 */}
           <div className="rounded-xl bg-[#101622] border border-[#222f46] p-4 space-y-3">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <span className="text-[12.5px] font-semibold text-[#dce5f4]">
-                API 凭证、SOCKS5 代理与多 DC 连接池
+                SOCKS5 代理与多 DC 连接池
               </span>
-              <span className="text-[11px] text-[#7c8ba4]">
-                在 my.telegram.org 申请个人 API ID / Hash
+              <span
+                className={`text-[11px] px-2 py-0.5 rounded-full border ${
+                  hasCustomApi
+                    ? "bg-sky-500/10 border-sky-500/30 text-sky-300"
+                    : "bg-emerald-500/10 border-emerald-500/30 text-emerald-300"
+                }`}
+              >
+                {hasCustomApi ? "使用自定义 API 凭证" : "已内置默认 API 凭证 · 免申请直登"}
               </span>
-            </div>
-
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="block text-[12px] text-[#9fb0cc] mb-1">API ID</label>
-                <input
-                  type="text"
-                  value={apiId}
-                  onChange={(e) => setApiId(e.target.value)}
-                  placeholder="例如 20401234"
-                  className="w-full px-3 py-1.5 rounded-lg bg-[#0c111a] border border-[#27344d] text-[#e6edf3] font-mono text-[12px]"
-                />
-              </div>
-              <div>
-                <label className="block text-[12px] text-[#9fb0cc] mb-1">API Hash</label>
-                <input
-                  type="password"
-                  value={apiHash}
-                  onChange={(e) => setApiHash(e.target.value)}
-                  placeholder="32 位十六进制字符串"
-                  className="w-full px-3 py-1.5 rounded-lg bg-[#0c111a] border border-[#27344d] text-[#e6edf3] font-mono text-[12px]"
-                />
-              </div>
             </div>
 
             <div>
@@ -455,6 +450,70 @@ export const TelegramModal: React.FC<TelegramModalProps> = ({
                 支持占位符: {"{name}"} 原名 · {"{stem}"} 主名 · {"{ext}"} 扩展名 · {"{id}"} 消息ID ·{" "}
                 {"{peer}"} 频道 · {"{date}"} 日期 · {"{time}"} 时间 · {"{type}"} 类型 · {"{dc}"} DC
               </div>
+            </div>
+
+            {/* 可选高级项：自定义 API ID / API Hash */}
+            <div className="rounded-lg bg-[#0c111a]/70 border border-[#202c42] px-3 py-2">
+              <div className="flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowCustomApi((v) => !v)}
+                  className="flex items-center gap-1.5 text-[12px] text-[#9fb0cc] hover:text-[#e6edf3] cursor-pointer"
+                >
+                  {showCustomApi ? (
+                    <ChevronDown className="w-3.5 h-3.5 text-sky-400" />
+                  ) : (
+                    <ChevronRight className="w-3.5 h-3.5 text-[#7c8ba4]" />
+                  )}
+                  <span>高级：自定义 API 凭证（可选，留空自动使用内置默认）</span>
+                </button>
+                {(apiId.trim() || apiHash.trim()) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setApiId("");
+                      setApiHash("");
+                    }}
+                    className="text-[11px] text-sky-400 hover:text-sky-300 cursor-pointer"
+                  >
+                    恢复内置默认
+                  </button>
+                )}
+              </div>
+
+              {showCustomApi && (
+                <div className="mt-2.5 space-y-2">
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-[11.5px] text-[#8d9cb5] mb-1">
+                        自定义 API ID
+                      </label>
+                      <input
+                        type="text"
+                        value={apiId}
+                        onChange={(e) => setApiId(e.target.value)}
+                        placeholder="留空使用内置凭证"
+                        className="w-full px-3 py-1.5 rounded-lg bg-[#0c111a] border border-[#27344d] text-[#e6edf3] font-mono text-[12px]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11.5px] text-[#8d9cb5] mb-1">
+                        自定义 API Hash
+                      </label>
+                      <input
+                        type="password"
+                        value={apiHash}
+                        onChange={(e) => setApiHash(e.target.value)}
+                        placeholder="留空使用内置凭证"
+                        className="w-full px-3 py-1.5 rounded-lg bg-[#0c111a] border border-[#27344d] text-[#e6edf3] font-mono text-[12px]"
+                      />
+                    </div>
+                  </div>
+                  <div className="text-[11px] text-[#6d7c96]">
+                    默认已内置凭证，无需申请即可直接扫码登录；若长期高频批量下载，可在 my.telegram.org 申请个人凭证填入以降低风控概率。
+                  </div>
+                </div>
+              )}
             </div>
 
             <div className="flex items-center justify-between pt-1">
