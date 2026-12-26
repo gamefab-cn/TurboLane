@@ -1065,6 +1065,12 @@ mod tests {
             seeds: 0,
             files: vec![],
             trackers: vec![],
+            media_site: None,
+            media_format: None,
+            media_audio_only: false,
+            media_thumbnail: None,
+            media_duration: None,
+            media_formats: vec![],
             created_at: 0,
             updated_at: 0,
         };

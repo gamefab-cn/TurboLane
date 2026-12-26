@@ -1,5 +1,8 @@
 use crate::bridge::installer;
-use crate::core::{AppSettings, BrowserIntegrationStatus, DownloadTask, GlobalTelemetry};
+use crate::core::{
+    AppSettings, BrowserIntegrationStatus, DownloadTask, GlobalTelemetry, MediaProbeResult,
+    MediaToolchainStatus,
+};
 use crate::state::AppState;
 use base64::Engine as _;
 use std::collections::HashMap;
@@ -74,6 +77,73 @@ pub async fn add_torrent_base64(
         .map_err(|e| format!("种子 Base64 解码失败: {e}"))?;
     state
         .add_torrent_bytes_task(bytes, filename, save_dir, sequential.unwrap_or(false))
+        .await
+}
+
+#[tauri::command]
+pub async fn get_media_toolchain_status(
+    state: State<'_, Arc<AppState>>,
+) -> Result<MediaToolchainStatus, String> {
+    Ok(state.get_media_toolchain_status().await)
+}
+
+#[tauri::command]
+pub async fn install_ytdlp(
+    state: State<'_, Arc<AppState>>,
+) -> Result<MediaToolchainStatus, String> {
+    state.install_ytdlp().await
+}
+
+#[tauri::command]
+pub async fn probe_media_url(
+    state: State<'_, Arc<AppState>>,
+    url: String,
+    headers: Option<HashMap<String, String>>,
+    cookies_txt: Option<String>,
+) -> Result<MediaProbeResult, String> {
+    state
+        .probe_media_url(url, headers.unwrap_or_default(), cookies_txt)
+        .await
+}
+
+#[tauri::command]
+pub async fn add_media_task(
+    state: State<'_, Arc<AppState>>,
+    url: String,
+    title: Option<String>,
+    save_dir: Option<String>,
+    media_site: Option<String>,
+    format_selector: Option<String>,
+    audio_only: Option<bool>,
+    select_format: Option<bool>,
+    headers: Option<HashMap<String, String>>,
+    cookies_txt: Option<String>,
+) -> Result<DownloadTask, String> {
+    state
+        .add_media_task(
+            url,
+            title,
+            save_dir,
+            media_site,
+            format_selector,
+            audio_only.unwrap_or(false),
+            select_format.unwrap_or(false),
+            headers.unwrap_or_default(),
+            cookies_txt,
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn confirm_media_format(
+    state: State<'_, Arc<AppState>>,
+    task_id: String,
+    format_selector: String,
+    audio_only: bool,
+    custom_name: Option<String>,
+) -> Result<(), String> {
+    state
+        .confirm_media_format(&task_id, format_selector, audio_only, custom_name)
         .await
 }
 

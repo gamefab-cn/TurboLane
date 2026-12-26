@@ -9,8 +9,10 @@ import {
   HardDrive,
   Loader2,
   Magnet,
+  Music,
   RefreshCw,
   ShieldCheck,
+  SlidersHorizontal,
   Trash2,
 } from "lucide-react";
 import type { DownloadTask } from "../types/download";
@@ -18,6 +20,8 @@ import {
   computePercent,
   formatBytes,
   formatEta,
+  formatMediaQualityLabel,
+  formatMediaSiteLabel,
   formatSpeed,
 } from "../utils/format";
 
@@ -34,6 +38,13 @@ interface TaskTableProps {
 }
 
 function renderFileIcon(task: DownloadTask) {
+  if (task.kind === "media") {
+    return task.mediaAudioOnly ? (
+      <Music className="w-4 h-4 text-emerald-400" />
+    ) : (
+      <Film className="w-4 h-4 text-sky-400" />
+    );
+  }
   const lower = task.name.toLowerCase();
   if (lower.endsWith(".mkv") || lower.endsWith(".mp4") || lower.endsWith(".avi")) {
     return <Film className="w-4 h-4 text-[#8b98ae]" />;
@@ -53,6 +64,21 @@ function renderFileIcon(task: DownloadTask) {
   return <HardDrive className="w-4 h-4 text-[#8b98ae]" />;
 }
 
+function mediaSiteBadgeClass(site: string | null): string {
+  switch ((site || "").toLowerCase()) {
+    case "youtube":
+      return "bg-rose-500/15 text-rose-300 border-rose-500/30";
+    case "bilibili":
+      return "bg-pink-500/15 text-pink-300 border-pink-500/30";
+    case "douyin":
+      return "bg-teal-500/15 text-teal-300 border-teal-500/30";
+    case "x":
+      return "bg-slate-400/15 text-slate-200 border-slate-400/30";
+    default:
+      return "bg-sky-500/15 text-sky-300 border-sky-500/30";
+  }
+}
+
 function renderStatusBadge(task: DownloadTask) {
   switch (task.status) {
     case "completed":
@@ -64,13 +90,13 @@ function renderStatusBadge(task: DownloadTask) {
     case "metadata_fetching":
       return (
         <span className="inline-flex items-center px-2.5 py-0.5 rounded-md text-[11.5px] font-medium bg-[#1e2638] text-[#9fb0cc] border border-[#2d3850]">
-          DHT 获取中
+          {task.kind === "media" ? "解析音视频" : "DHT 获取中"}
         </span>
       );
     case "awaiting_file_selection":
       return (
         <span className="inline-flex items-center px-2.5 py-0.5 rounded-md text-[11.5px] font-medium bg-amber-500/15 text-amber-400 border border-amber-500/30">
-          待选文件
+          {task.kind === "media" ? "待选画质" : "待选文件"}
         </span>
       );
     case "need_refresh":
@@ -96,6 +122,13 @@ function renderStatusBadge(task: DownloadTask) {
         </span>
       );
     default:
+      if (task.kind === "media") {
+        return (
+          <span className="inline-flex items-center px-2.5 py-0.5 rounded-md text-[11.5px] font-medium bg-sky-500/15 text-sky-300 border border-sky-500/30">
+            {formatMediaQualityLabel(task.mediaFormat, task.mediaAudioOnly)}
+          </span>
+        );
+      }
       if (task.kind === "magnet" || task.kind === "torrent") {
         return (
           <span className="inline-flex items-center px-2.5 py-0.5 rounded-md text-[11.5px] font-medium bg-[#1d2638] text-[#9cb0cf] border border-[#2d3a54]">
@@ -209,6 +242,15 @@ export const TaskTable: React.FC<TaskTableProps> = ({
                   >
                     {task.name}
                   </span>
+                  {task.kind === "media" && task.mediaSite && (
+                    <span
+                      className={`inline-flex items-center px-1.5 py-0.5 text-[10px] font-semibold rounded border shrink-0 ${mediaSiteBadgeClass(
+                        task.mediaSite
+                      )}`}
+                    >
+                      {formatMediaSiteLabel(task.mediaSite)}
+                    </span>
+                  )}
                   {task.isPrivate && (
                     <span
                       title="私有种子（PT）：已自动禁用 DHT/PEX/LSD"
@@ -230,7 +272,7 @@ export const TaskTable: React.FC<TaskTableProps> = ({
                   {task.status === "metadata_fetching" ? (
                     <div className="flex items-center gap-1.5 text-[12px] text-[#95a6c2]">
                       <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-400" />
-                      <span>解析元数据</span>
+                      <span>{task.kind === "media" ? "解析音视频轨道" : "解析元数据"}</span>
                     </div>
                   ) : task.status === "awaiting_file_selection" ? (
                     <button
@@ -241,8 +283,17 @@ export const TaskTable: React.FC<TaskTableProps> = ({
                       }}
                       className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11.5px] font-medium bg-amber-500/20 text-amber-300 hover:bg-amber-500/30 border border-amber-500/40 cursor-pointer"
                     >
-                      <FolderCheck className="w-3.5 h-3.5" />
-                      勾选文件 ({task.files.length})
+                      {task.kind === "media" ? (
+                        <>
+                          <SlidersHorizontal className="w-3.5 h-3.5" />
+                          选择画质 ({task.mediaFormats.length})
+                        </>
+                      ) : (
+                        <>
+                          <FolderCheck className="w-3.5 h-3.5" />
+                          勾选文件 ({task.files.length})
+                        </>
+                      )}
                     </button>
                   ) : task.status === "need_refresh" ? (
                     <button
@@ -263,6 +314,8 @@ export const TaskTable: React.FC<TaskTableProps> = ({
                           className={`h-full rounded-full transition-all duration-300 ${
                             task.status === "completed"
                               ? "bg-emerald-400"
+                              : task.kind === "media"
+                              ? "bg-gradient-to-r from-[#0ea5e9] to-[#34d399]"
                               : task.kind === "magnet" || task.kind === "torrent"
                               ? "bg-[#63789b]"
                               : "bg-gradient-to-r from-[#2563eb] to-[#38bdf8]"

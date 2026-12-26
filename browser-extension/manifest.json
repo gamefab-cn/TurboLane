@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "TurboLane 极道下载助手",
   "version": "0.1.0",
-  "description": "接管大文件与 .torrent 下载，智能识别网页磁力链接与 InfoHash，一键批量推送至 TurboLane 桌面端。",
+  "description": "接管大文件与 .torrent 下载，侦测 YouTube/X/哔哩哔哩/抖音等在线音视频（支持 yt-dlp），智能识别磁力与 InfoHash。",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAmOZcGh74TrloSAs3QSjm/srXCyLWJ+xYTZWKK+OhppcXx9irMa6pWJ+hlmGfW21vqBgyH8HVDlwhsgVFJMt6oZyudu1JatqF3On1Y7xkb1XznvWFzCaxg/l/Bf9VFPLDF/rZ59v+BlEvFSQpDQginupl/YkPl/7n3/8Ae3WhmAe2uW59b1F263/SqWYmXtrJ117Dl7pHDKdrYehGYW5meXAcvQJQSq4FwJE5+UFwCtUwdzjWXK9VrJ4hyI8OKor03OJGBQ7w+pk3OGiS2xYfOG85sjSM+EX+Hzo2oSkU4Q9gSxCwMGZXdHgc8na+gTn2/5exvwMZMson3zZhTWq0oQIDAQAB",
   "icons": {
     "32": "icons/32x32.png",
@@ -22,7 +22,8 @@
     "contextMenus",
     "storage",
     "nativeMessaging",
-    "activeTab"
+    "activeTab",
+    "webRequest"
   ],
   "host_permissions": [
     "<all_urls>"

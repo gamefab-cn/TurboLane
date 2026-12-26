@@ -1,34 +1,40 @@
 import React, { useState } from "react";
-import { Check, Link2, Loader2 } from "lucide-react";
+import { Check, Download, Film, Link2, Loader2 } from "lucide-react";
 import type {
   AppSettings,
   BrowserIntegrationStatus,
+  MediaToolchainStatus,
 } from "../types/download";
 import { BraveIcon, ChromeIcon, EdgeIcon, FirefoxIcon } from "./BrandIcons";
 
 interface ExtensionPanelProps {
   status: BrowserIntegrationStatus;
+  mediaToolchain: MediaToolchainStatus;
   settings: AppSettings;
   onInstallBrowser: (
     browser: "chrome" | "edge" | "brave" | "firefox",
     customExtensionId?: string
   ) => Promise<void>;
   onRegisterProtocols: () => Promise<void>;
+  onInstallYtdlp: () => Promise<void>;
   onToggleSetting: (
-    key: "smartMagnetDetect" | "takeoverBrowserDownloads",
+    key: "smartMagnetDetect" | "takeoverBrowserDownloads" | "mediaSniffing",
     value: boolean
   ) => void;
 }
 
 export const ExtensionPanel: React.FC<ExtensionPanelProps> = ({
   status,
+  mediaToolchain,
   settings,
   onInstallBrowser,
   onRegisterProtocols,
+  onInstallYtdlp,
   onToggleSetting,
 }) => {
   const [installing, setInstalling] = useState<string | null>(null);
   const [registering, setRegistering] = useState(false);
+  const [installingYtdlp, setInstallingYtdlp] = useState(false);
   const [customExtId, setCustomExtId] = useState("");
 
   const browsers: {
@@ -81,13 +87,22 @@ export const ExtensionPanel: React.FC<ExtensionPanelProps> = ({
     }
   };
 
+  const handleInstallYtdlp = async () => {
+    setInstallingYtdlp(true);
+    try {
+      await onInstallYtdlp();
+    } finally {
+      setInstallingYtdlp(false);
+    }
+  };
+
   return (
-    <aside className="w-[272px] shrink-0 bg-[#101520] border-l border-[#1e2636] p-4 flex flex-col justify-between overflow-y-auto select-none">
+    <aside className="w-[276px] shrink-0 bg-[#101520] border-l border-[#1e2636] p-4 flex flex-col justify-between overflow-y-auto select-none">
       <div>
         <div className="mb-4">
           <h2 className="text-[15px] font-semibold text-[#e6edf3]">浏览器扩展</h2>
           <p className="text-[12px] text-[#7c8ba4] mt-1">
-            点击一键安装与接管设置
+            一键安装扩展、音视频侦测与接管
           </p>
         </div>
 
@@ -96,7 +111,7 @@ export const ExtensionPanel: React.FC<ExtensionPanelProps> = ({
           {browsers.map((b) => (
             <div
               key={b.id}
-              className="rounded-xl bg-[#151c2a] border border-[#232f45] px-3 py-3 flex items-center justify-between gap-2"
+              className="rounded-xl bg-[#151c2a] border border-[#232f45] px-3 py-2.5 flex items-center justify-between gap-2"
             >
               <div className="flex items-center gap-2.5 min-w-0">
                 {b.icon}
@@ -144,14 +159,75 @@ export const ExtensionPanel: React.FC<ExtensionPanelProps> = ({
 
         <div className="my-4 border-t border-[#1e273a]" />
 
-        {/* 接管与磁力智能识别开关 */}
-        <div className="space-y-4">
+        {/* 音视频引擎（yt-dlp / FFmpeg）状态卡 */}
+        <div className="rounded-xl bg-[#151c2a] border border-[#232f45] p-3 mb-4 space-y-2">
+          <div className="flex items-center justify-between">
+            <span className="inline-flex items-center gap-1.5 text-[12.5px] font-semibold text-[#e6edf3]">
+              <Film className="w-3.5 h-3.5 text-sky-400" />
+              音视频引擎 (yt-dlp)
+            </span>
+            <span
+              className={`text-[10.5px] px-1.5 py-0.5 rounded font-medium ${
+                mediaToolchain.ytdlpFound
+                  ? "bg-emerald-500/15 text-emerald-400"
+                  : "bg-amber-500/15 text-amber-300"
+              }`}
+            >
+              {mediaToolchain.ytdlpFound
+                ? mediaToolchain.ytdlpVersion || "就绪"
+                : "未安装"}
+            </span>
+          </div>
+          <div className="text-[11px] text-[#7c8ba4] leading-relaxed">
+            支持 YouTube / X / 哔哩哔哩 / 抖音等音视频解析下载
+            {mediaToolchain.ffmpegFound
+              ? " · FFmpeg 混流已就绪"
+              : " · 未检测到 FFmpeg（将优先单文件流）"}
+          </div>
+          <button
+            type="button"
+            disabled={installingYtdlp}
+            onClick={handleInstallYtdlp}
+            className="w-full py-1.5 px-2.5 rounded-lg bg-[#1b273e] hover:bg-[#233250] disabled:opacity-60 border border-[#2e4063] text-[11.5px] font-medium text-[#d8e6fc] flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+          >
+            {installingYtdlp ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Download className="w-3.5 h-3.5 text-sky-400" />
+            )}
+            <span>
+              {installingYtdlp
+                ? "正在下载官方 yt-dlp..."
+                : mediaToolchain.ytdlpFound
+                ? "更新内置 yt-dlp"
+                : "一键安装 yt-dlp"}
+            </span>
+          </button>
+        </div>
+
+        {/* 接管与智能识别开关 */}
+        <div className="space-y-3.5">
           <div className="flex items-start justify-between gap-3">
             <div>
-              <div className="text-[13.5px] font-medium text-[#e6edf3]">
+              <div className="text-[13px] font-medium text-[#e6edf3]">
+                在线音视频侦测
+              </div>
+              <div className="text-[11px] text-[#7c8ba4] mt-0.5">
+                YouTube / X / B站 / 抖音 / M3U8
+              </div>
+            </div>
+            <ToggleSwitch
+              checked={settings.mediaSniffing}
+              onChange={(val) => onToggleSetting("mediaSniffing", val)}
+            />
+          </div>
+
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <div className="text-[13px] font-medium text-[#e6edf3]">
                 磁力智能识别
               </div>
-              <div className="text-[11.5px] text-[#7c8ba4] mt-0.5">
+              <div className="text-[11px] text-[#7c8ba4] mt-0.5">
                 自动识别网页磁力链接与 Hash
               </div>
             </div>
@@ -163,10 +239,10 @@ export const ExtensionPanel: React.FC<ExtensionPanelProps> = ({
 
           <div className="flex items-start justify-between gap-3">
             <div>
-              <div className="text-[13.5px] font-medium text-[#e6edf3]">
+              <div className="text-[13px] font-medium text-[#e6edf3]">
                 接管系统下载
               </div>
-              <div className="text-[11.5px] text-[#7c8ba4] mt-0.5">
+              <div className="text-[11px] text-[#7c8ba4] mt-0.5">
                 拦截浏览器默认下载任务
               </div>
             </div>
@@ -180,7 +256,7 @@ export const ExtensionPanel: React.FC<ExtensionPanelProps> = ({
         </div>
 
         {/* 系统 magnet: / .torrent 协议关联 */}
-        <div className="mt-5 pt-4 border-t border-[#1e273a]">
+        <div className="mt-4 pt-4 border-t border-[#1e273a]">
           <button
             type="button"
             disabled={registering}

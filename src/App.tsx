@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import {
   ArrowDown,
   ArrowUp,
+  Film,
   Magnet,
   Pause,
   Play,
@@ -16,6 +17,7 @@ import { TurboLaneLogo } from "./components/BrandIcons";
 import { ExtensionPanel } from "./components/ExtensionPanel";
 import {
   BtFileSelectionModal,
+  MediaFormatSelectionModal,
   NewTaskModal,
   RefreshLinkModal,
   SettingsModal,
@@ -29,6 +31,7 @@ import type {
   ChunkCellState,
   DownloadTask,
   GlobalTelemetry,
+  MediaToolchainStatus,
 } from "./types/download";
 import { formatSpeedZero } from "./utils/format";
 
@@ -47,6 +50,19 @@ const DEFAULT_SETTINGS: AppSettings = {
   smartMagnetDetect: true,
   takeoverBrowserDownloads: true,
   minTakeoverSizeKb: 1024,
+  mediaSniffing: true,
+  mediaDefaultQuality: "best",
+  ytdlpPath: "",
+  ffmpegPath: "",
+};
+
+const DEFAULT_MEDIA_TOOLCHAIN: MediaToolchainStatus = {
+  ytdlpFound: false,
+  ytdlpPath: null,
+  ytdlpVersion: null,
+  ffmpegFound: false,
+  ffmpegPath: null,
+  ffmpegVersion: null,
 };
 
 const DEFAULT_TELEMETRY: GlobalTelemetry = {
@@ -124,6 +140,12 @@ function createPreviewFallbackTasks(): DownloadTask[] {
       seeds: 0,
       files: [],
       trackers: [],
+      mediaSite: null,
+      mediaFormat: null,
+      mediaAudioOnly: false,
+      mediaThumbnail: null,
+      mediaDuration: null,
+      mediaFormats: [],
       createdAt: 4,
       updatedAt: 4,
     },
@@ -183,6 +205,12 @@ function createPreviewFallbackTasks(): DownloadTask[] {
           peers: 36,
         },
       ],
+      mediaSite: null,
+      mediaFormat: null,
+      mediaAudioOnly: false,
+      mediaThumbnail: null,
+      mediaDuration: null,
+      mediaFormats: [],
       createdAt: 3,
       updatedAt: 3,
     },
@@ -219,6 +247,12 @@ function createPreviewFallbackTasks(): DownloadTask[] {
       seeds: 0,
       files: [],
       trackers: [],
+      mediaSite: null,
+      mediaFormat: null,
+      mediaAudioOnly: false,
+      mediaThumbnail: null,
+      mediaDuration: null,
+      mediaFormats: [],
       createdAt: 2,
       updatedAt: 2,
     },
@@ -255,6 +289,12 @@ function createPreviewFallbackTasks(): DownloadTask[] {
       seeds: 0,
       files: [],
       trackers: [],
+      mediaSite: null,
+      mediaFormat: null,
+      mediaAudioOnly: false,
+      mediaThumbnail: null,
+      mediaDuration: null,
+      mediaFormats: [],
       createdAt: 1,
       updatedAt: 1,
     },
@@ -294,6 +334,9 @@ export function App() {
             nativeHostRunning: true,
           }
   );
+  const [mediaToolchain, setMediaToolchain] = useState<MediaToolchainStatus>(
+    DEFAULT_MEDIA_TOOLCHAIN
+  );
 
   const [activeFilter, setActiveFilter] = useState<NavFilter>("all");
   const [searchQuery, setSearchQuery] = useState("");
@@ -304,7 +347,7 @@ export function App() {
     inTauri ? new Set() : new Set(["preview-1"])
   );
   const [showExtensionPanel, setShowExtensionPanel] = useState(true);
-  const [newTaskMode, setNewTaskMode] = useState<"http" | "magnet" | null>(null);
+  const [newTaskMode, setNewTaskMode] = useState<"http" | "media" | "magnet" | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [fileSelectTask, setFileSelectTask] = useState<DownloadTask | null>(null);
   const [refreshTask, setRefreshTask] = useState<DownloadTask | null>(null);
@@ -341,6 +384,7 @@ export function App() {
     if (!inTauri) return;
     api.getSettings().then(setSettings).catch(() => {});
     api.getBrowserIntegrationStatus().then(setIntegration).catch(() => {});
+    api.getMediaToolchainStatus().then(setMediaToolchain).catch(() => {});
     refreshAll();
 
     const timer = setInterval(refreshAll, 1000);
@@ -375,6 +419,7 @@ export function App() {
         )
       ).length,
       completed: tasks.filter((t) => t.status === "completed").length,
+      media: tasks.filter((t) => t.kind === "media").length,
       bt: tasks.filter((t) => t.kind === "magnet" || t.kind === "torrent").length,
     }),
     [tasks]
@@ -392,7 +437,8 @@ export function App() {
         return false;
       }
       if (activeFilter === "completed" && t.status !== "completed") return false;
-      if (activeFilter === "bt" && t.kind === "http") return false;
+      if (activeFilter === "media" && t.kind !== "media") return false;
+      if (activeFilter === "bt" && t.kind !== "magnet" && t.kind !== "torrent") return false;
       if (q && !t.name.toLowerCase().includes(q) && !t.url.toLowerCase().includes(q)) {
         return false;
       }
@@ -480,11 +526,28 @@ export function App() {
     }
   };
 
+  const handleInstallYtdlp = async () => {
+    if (!inTauri) {
+      showToast("浏览器预览模式：将在桌面端自动下载官方 yt-dlp 二进制文件");
+      return;
+    }
+    try {
+      const next = await api.installYtdlp();
+      setMediaToolchain(next);
+      showToast(
+        `yt-dlp 安装/更新成功 (${next.ytdlpVersion || "已就绪"})`
+      );
+    } catch (e) {
+      showToast(`安装 yt-dlp 失败: ${String(e)}`);
+    }
+  };
+
   const handleUpdateSettings = async (next: AppSettings) => {
     setSettings(next);
     if (inTauri) {
       const saved = await api.updateSettings(next);
       setSettings(saved);
+      api.getMediaToolchainStatus().then(setMediaToolchain).catch(() => {});
       showToast("设置已保存并立即生效");
     }
   };
@@ -517,7 +580,7 @@ export function App() {
           </div>
         </div>
         <div className="text-[11.5px] text-[#6d7d99]">
-          多线程动态工作窃取 · 异步缓冲刷盘 · 磁力/BT · Manifest V3
+          多线程动态工作窃取 · 在线音视频 (yt-dlp) · 磁力/BT · Manifest V3
         </div>
       </header>
 
@@ -532,6 +595,15 @@ export function App() {
           >
             <Plus className="w-4 h-4 text-[#9fb2cf]" />
             新建任务
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setNewTaskMode("media")}
+            className="h-9 px-3.5 rounded-lg bg-[#182030] hover:bg-[#202b40] border border-[#28354e] text-[13px] font-medium text-[#e6edf3] inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+          >
+            <Film className="w-4 h-4 text-sky-400" />
+            在线视频
           </button>
 
           <button
@@ -685,9 +757,11 @@ export function App() {
         {showExtensionPanel && (
           <ExtensionPanel
             status={integration}
+            mediaToolchain={mediaToolchain}
             settings={settings}
             onInstallBrowser={handleInstallBrowser}
             onRegisterProtocols={handleRegisterProtocols}
+            onInstallYtdlp={handleInstallYtdlp}
             onToggleSetting={(key, value) => {
               handleUpdateSettings({ ...settings, [key]: value });
             }}
@@ -701,6 +775,9 @@ export function App() {
           initialMode={newTaskMode}
           defaultDir={settings.downloadDir}
           defaultThreads={settings.defaultThreads}
+          defaultQuality={settings.mediaDefaultQuality}
+          mediaToolchain={mediaToolchain}
+          onInstallYtdlp={handleInstallYtdlp}
           onClose={() => setNewTaskMode(null)}
           onSubmitHttp={async (payload) => {
             if (!inTauri) {
@@ -711,6 +788,16 @@ export function App() {
             setSelectedTaskId(task.id);
             await refreshAll();
             showToast(`已开始多线程下载: ${task.name}`);
+          }}
+          onSubmitMedia={async (payload) => {
+            if (!inTauri) {
+              showToast(`预览模式：已创建在线音视频任务 ${payload.url}`);
+              return;
+            }
+            const task = await api.addMediaTask(payload);
+            setSelectedTaskId(task.id);
+            await refreshAll();
+            showToast(`已创建在线音视频下载: ${task.name}`);
           }}
           onSubmitMagnet={async (payload) => {
             if (!inTauri) {
@@ -731,7 +818,26 @@ export function App() {
         />
       )}
 
-      {fileSelectTask && (
+      {fileSelectTask && fileSelectTask.kind === "media" && (
+        <MediaFormatSelectionModal
+          task={fileSelectTask}
+          hasFfmpeg={mediaToolchain.ffmpegFound}
+          onClose={() => setFileSelectTask(null)}
+          onConfirm={async (formatSelector, audioOnly, customName) => {
+            if (!inTauri) return;
+            await api.confirmMediaFormat({
+              taskId: fileSelectTask.id,
+              formatSelector,
+              audioOnly,
+              customName,
+            });
+            await refreshAll();
+            showToast(`已开始下载音视频: ${customName || fileSelectTask.name}`);
+          }}
+        />
+      )}
+
+      {fileSelectTask && fileSelectTask.kind !== "media" && (
         <BtFileSelectionModal
           task={fileSelectTask}
           onClose={() => setFileSelectTask(null)}

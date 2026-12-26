@@ -1,20 +1,68 @@
 import React, { useState } from "react";
-import { FolderOpen, Globe, Magnet, RefreshCw, Settings, Upload, X } from "lucide-react";
+import {
+  Download,
+  Film,
+  FolderOpen,
+  Globe,
+  Loader2,
+  Magnet,
+  Music,
+  RefreshCw,
+  Search,
+  Settings,
+  SlidersHorizontal,
+  Upload,
+  X,
+} from "lucide-react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import type { AppSettings, DownloadTask } from "../types/download";
-import { isTauriRuntime } from "../api/tauri";
-import { formatBytes } from "../utils/format";
+import type {
+  AppSettings,
+  DownloadTask,
+  MediaProbeResult,
+  MediaToolchainStatus,
+} from "../types/download";
+import { api, isTauriRuntime } from "../api/tauri";
+import {
+  formatBytes,
+  formatDuration,
+  formatMediaSiteLabel,
+} from "../utils/format";
+
+const QUALITY_PRESETS: {
+  id: string;
+  label: string;
+  audioOnly: boolean;
+}[] = [
+  { id: "best", label: "最高画质", audioOnly: false },
+  { id: "2160", label: "4K 2160P", audioOnly: false },
+  { id: "1080", label: "1080P HD", audioOnly: false },
+  { id: "720", label: "720P", audioOnly: false },
+  { id: "audio_m4a", label: "仅音频 M4A", audioOnly: true },
+  { id: "audio_mp3", label: "仅音频 MP3", audioOnly: true },
+];
 
 interface NewTaskModalProps {
-  initialMode: "http" | "magnet";
+  initialMode: "http" | "media" | "magnet";
   defaultDir: string;
   defaultThreads: number;
+  defaultQuality: string;
+  mediaToolchain: MediaToolchainStatus;
+  onInstallYtdlp: () => Promise<void>;
   onClose: () => void;
   onSubmitHttp: (payload: {
     url: string;
     filename?: string;
     saveDir?: string;
     threads: number;
+    headers?: Record<string, string>;
+  }) => Promise<void>;
+  onSubmitMedia: (payload: {
+    url: string;
+    title?: string;
+    saveDir?: string;
+    mediaSite?: string;
+    formatSelector?: string;
+    audioOnly: boolean;
     headers?: Record<string, string>;
   }) => Promise<void>;
   onSubmitMagnet: (payload: {
@@ -33,12 +81,16 @@ export const NewTaskModal: React.FC<NewTaskModalProps> = ({
   initialMode,
   defaultDir,
   defaultThreads,
+  defaultQuality,
+  mediaToolchain,
+  onInstallYtdlp,
   onClose,
   onSubmitHttp,
+  onSubmitMedia,
   onSubmitMagnet,
   onSubmitTorrentFile,
 }) => {
-  const [mode, setMode] = useState<"http" | "magnet">(initialMode);
+  const [mode, setMode] = useState<"http" | "media" | "magnet">(initialMode);
   const [url, setUrl] = useState("");
   const [filename, setFilename] = useState("");
   const [saveDir, setSaveDir] = useState(defaultDir);
@@ -47,6 +99,19 @@ export const NewTaskModal: React.FC<NewTaskModalProps> = ({
   const [cookie, setCookie] = useState("");
   const [magnet, setMagnet] = useState("");
   const [sequential, setSequential] = useState(false);
+
+  // 在线音视频（yt-dlp）状态
+  const [mediaUrl, setMediaUrl] = useState("");
+  const [mediaTitle, setMediaTitle] = useState("");
+  const [mediaCookie, setMediaCookie] = useState("");
+  const [formatSelector, setFormatSelector] = useState(defaultQuality || "best");
+  const [audioOnly, setAudioOnly] = useState(
+    defaultQuality === "audio_m4a" || defaultQuality === "audio_mp3" || defaultQuality === "audio"
+  );
+  const [probing, setProbing] = useState(false);
+  const [probeResult, setProbeResult] = useState<MediaProbeResult | null>(null);
+  const [installingYtdlp, setInstallingYtdlp] = useState(false);
+
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -89,6 +154,47 @@ export const NewTaskModal: React.FC<NewTaskModalProps> = ({
     }
   };
 
+  const handleProbeMedia = async () => {
+    if (!mediaUrl.trim()) {
+      setError("请先粘贴 YouTube / X / 哔哩哔哩 / 抖音等视频链接");
+      return;
+    }
+    if (!isTauriRuntime()) {
+      setError("浏览器预览模式不支持调用本机 yt-dlp 解析，请在桌面端使用");
+      return;
+    }
+    setProbing(true);
+    setError(null);
+    try {
+      const headers: Record<string, string> = {};
+      if (mediaCookie.trim()) headers["Cookie"] = mediaCookie.trim();
+      const result = await api.probeMediaUrl({
+        url: mediaUrl.trim(),
+        headers: Object.keys(headers).length > 0 ? headers : undefined,
+      });
+      setProbeResult(result);
+      if (result.title && !mediaTitle.trim()) {
+        setMediaTitle(result.title);
+      }
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setProbing(false);
+    }
+  };
+
+  const handleInstallYtdlpHere = async () => {
+    setInstallingYtdlp(true);
+    setError(null);
+    try {
+      await onInstallYtdlp();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setInstallingYtdlp(false);
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setSubmitting(true);
@@ -104,6 +210,19 @@ export const NewTaskModal: React.FC<NewTaskModalProps> = ({
           filename: filename.trim() || undefined,
           saveDir: saveDir.trim() || undefined,
           threads,
+          headers: Object.keys(headers).length > 0 ? headers : undefined,
+        });
+      } else if (mode === "media") {
+        if (!mediaUrl.trim()) throw new Error("请输入在线视频或音频页面链接");
+        const headers: Record<string, string> = {};
+        if (mediaCookie.trim()) headers["Cookie"] = mediaCookie.trim();
+        await onSubmitMedia({
+          url: mediaUrl.trim(),
+          title: mediaTitle.trim() || probeResult?.title || undefined,
+          saveDir: saveDir.trim() || undefined,
+          mediaSite: probeResult?.site || undefined,
+          formatSelector: formatSelector || "best",
+          audioOnly,
           headers: Object.keys(headers).length > 0 ? headers : undefined,
         });
       } else {
@@ -124,10 +243,18 @@ export const NewTaskModal: React.FC<NewTaskModalProps> = ({
 
   return (
     <ModalShell
-      title={mode === "http" ? "新建多线程下载任务" : "新建磁力 / BT 种子任务"}
+      title={
+        mode === "http"
+          ? "新建多线程下载任务"
+          : mode === "media"
+          ? "新建在线音视频任务 (yt-dlp)"
+          : "新建磁力 / BT 种子任务"
+      }
       icon={
         mode === "http" ? (
           <Globe className="w-4 h-4 text-blue-400" />
+        ) : mode === "media" ? (
+          <Film className="w-4 h-4 text-sky-400" />
         ) : (
           <Magnet className="w-4 h-4 text-purple-400" />
         )
@@ -138,24 +265,35 @@ export const NewTaskModal: React.FC<NewTaskModalProps> = ({
         <button
           type="button"
           onClick={() => setMode("http")}
-          className={`flex-1 py-2 rounded-lg text-[13px] font-medium border transition-colors cursor-pointer ${
+          className={`flex-1 py-2 rounded-lg text-[12.5px] font-medium border transition-colors cursor-pointer ${
             mode === "http"
               ? "bg-blue-600/20 border-blue-500 text-blue-300"
               : "bg-[#141b28] border-[#253147] text-[#8d9cb5] hover:text-white"
           }`}
         >
-          HTTP / HTTPS 直链
+          HTTP 直链
+        </button>
+        <button
+          type="button"
+          onClick={() => setMode("media")}
+          className={`flex-1 py-2 rounded-lg text-[12.5px] font-medium border transition-colors cursor-pointer ${
+            mode === "media"
+              ? "bg-sky-600/20 border-sky-500 text-sky-300"
+              : "bg-[#141b28] border-[#253147] text-[#8d9cb5] hover:text-white"
+          }`}
+        >
+          在线音视频
         </button>
         <button
           type="button"
           onClick={() => setMode("magnet")}
-          className={`flex-1 py-2 rounded-lg text-[13px] font-medium border transition-colors cursor-pointer ${
+          className={`flex-1 py-2 rounded-lg text-[12.5px] font-medium border transition-colors cursor-pointer ${
             mode === "magnet"
               ? "bg-blue-600/20 border-blue-500 text-blue-300"
               : "bg-[#141b28] border-[#253147] text-[#8d9cb5] hover:text-white"
           }`}
         >
-          磁力链接 / .torrent
+          磁力 / .torrent
         </button>
       </div>
 
@@ -219,6 +357,163 @@ export const NewTaskModal: React.FC<NewTaskModalProps> = ({
                   onChange={(e) => setCookie(e.target.value)}
                   placeholder="session=..."
                   className="w-full px-3 py-2 rounded-lg bg-[#0f141f] border border-[#27344d] text-[#e6edf3] focus:outline-none focus:border-blue-500"
+                />
+              </div>
+            </div>
+          </>
+        ) : mode === "media" ? (
+          <>
+            {!mediaToolchain.ytdlpFound && (
+              <div className="flex items-center justify-between gap-3 px-3 py-2.5 rounded-lg bg-amber-500/12 border border-amber-500/35 text-[12px] text-amber-200">
+                <span>未检测到 yt-dlp，安装后即可解析 YouTube / X / B站 / 抖音</span>
+                <button
+                  type="button"
+                  disabled={installingYtdlp}
+                  onClick={handleInstallYtdlpHere}
+                  className="px-2.5 py-1 rounded-md bg-amber-500/25 hover:bg-amber-500/35 text-amber-100 font-medium inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                >
+                  {installingYtdlp ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Download className="w-3.5 h-3.5" />
+                  )}
+                  一键安装
+                </button>
+              </div>
+            )}
+
+            <div>
+              <label className="block text-[#9fb0cc] mb-1">
+                视频页面链接（支持 YouTube / X / 哔哩哔哩 / 抖音 / M3U8 等）
+              </label>
+              <div className="flex gap-2">
+                <input
+                  type="url"
+                  required
+                  value={mediaUrl}
+                  onChange={(e) => setMediaUrl(e.target.value)}
+                  placeholder="https://www.youtube.com/watch?v=... 或 B站 / 抖音 / X 链接"
+                  className="flex-1 px-3 py-2 rounded-lg bg-[#0f141f] border border-[#27344d] text-[#e6edf3] focus:outline-none focus:border-sky-500"
+                />
+                <button
+                  type="button"
+                  disabled={probing}
+                  onClick={handleProbeMedia}
+                  className="px-3 py-2 rounded-lg bg-[#18253d] hover:bg-[#203252] border border-[#2e4268] text-[#cfe0fb] inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+                >
+                  {probing ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Search className="w-3.5 h-3.5 text-sky-400" />
+                  )}
+                  {probing ? "解析中" : "解析画质"}
+                </button>
+              </div>
+            </div>
+
+            {/* 快捷画质与音频预设 */}
+            <div>
+              <label className="block text-[#9fb0cc] mb-1.5">画质 / 音频模式</label>
+              <div className="grid grid-cols-3 gap-1.5">
+                {QUALITY_PRESETS.map((p) => {
+                  const active = formatSelector === p.id;
+                  return (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => {
+                        setFormatSelector(p.id);
+                        setAudioOnly(p.audioOnly);
+                      }}
+                      className={`py-1.5 px-2 rounded-lg text-[12px] border transition-colors cursor-pointer ${
+                        active
+                          ? "bg-sky-500/20 border-sky-500 text-sky-200 font-medium"
+                          : "bg-[#101622] border-[#243047] text-[#94a3b8] hover:text-white"
+                      }`}
+                    >
+                      {p.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* 解析出的视频信息与精准轨道选择 */}
+            {probeResult && (
+              <div className="rounded-lg bg-[#101622] border border-[#26344f] p-3 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[12.5px] font-semibold text-[#e6edf3] truncate">
+                    {probeResult.title}
+                  </span>
+                  <span className="text-[11px] px-2 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/30 shrink-0">
+                    {formatMediaSiteLabel(probeResult.site)} ·{" "}
+                    {formatDuration(probeResult.durationSeconds)}
+                  </span>
+                </div>
+                {probeResult.formats.length > 0 && (
+                  <div className="max-h-[135px] overflow-y-auto space-y-1 pr-1">
+                    {probeResult.formats.slice(0, 18).map((f) => {
+                      const selId =
+                        f.hasVideo && !f.hasAudio && mediaToolchain.ffmpegFound
+                          ? `${f.formatId}+bestaudio/best`
+                          : f.formatId;
+                      const active = formatSelector === selId || formatSelector === f.formatId;
+                      return (
+                        <button
+                          key={f.formatId}
+                          type="button"
+                          onClick={() => {
+                            setFormatSelector(selId);
+                            setAudioOnly(!f.hasVideo && f.hasAudio);
+                          }}
+                          className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-md text-[11.5px] border text-left cursor-pointer ${
+                            active
+                              ? "bg-sky-500/20 border-sky-500 text-sky-200"
+                              : "bg-[#141c2c] border-[#222f46] text-[#c5d0e3] hover:border-[#34486b]"
+                          }`}
+                        >
+                          <span className="inline-flex items-center gap-1.5 min-w-0">
+                            {f.hasVideo ? (
+                              <Film className="w-3 h-3 text-sky-400 shrink-0" />
+                            ) : (
+                              <Music className="w-3 h-3 text-emerald-400 shrink-0" />
+                            )}
+                            <span className="font-medium">{f.resolution}</span>
+                            <span className="text-[#7c8ba4] uppercase">{f.ext}</span>
+                            {f.formatNote && (
+                              <span className="text-[#8d9cb5] truncate">{f.formatNote}</span>
+                            )}
+                          </span>
+                          <span className="text-[#8d9cb5] tabular-nums shrink-0 ml-2">
+                            {f.filesize ? formatBytes(f.filesize) : f.tbr ? `${Math.round(f.tbr)}k` : f.formatId}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-[#9fb0cc] mb-1">自定义文件名（可选）</label>
+                <input
+                  type="text"
+                  value={mediaTitle}
+                  onChange={(e) => setMediaTitle(e.target.value)}
+                  placeholder="默认使用视频标题"
+                  className="w-full px-3 py-2 rounded-lg bg-[#0f141f] border border-[#27344d] text-[#e6edf3] focus:outline-none focus:border-sky-500"
+                />
+              </div>
+              <div>
+                <label className="block text-[#9fb0cc] mb-1">Cookie（可选，浏览器推送自动携带）</label>
+                <input
+                  type="text"
+                  value={mediaCookie}
+                  onChange={(e) => setMediaCookie(e.target.value)}
+                  placeholder="SESSDATA=... / 登录态 Cookie"
+                  className="w-full px-3 py-2 rounded-lg bg-[#0f141f] border border-[#27344d] text-[#e6edf3] focus:outline-none focus:border-sky-500"
                 />
               </div>
             </div>
@@ -304,6 +599,168 @@ export const NewTaskModal: React.FC<NewTaskModalProps> = ({
           </button>
         </div>
       </form>
+    </ModalShell>
+  );
+};
+
+export const MediaFormatSelectionModal: React.FC<{
+  task: DownloadTask;
+  hasFfmpeg: boolean;
+  onClose: () => void;
+  onConfirm: (
+    formatSelector: string,
+    audioOnly: boolean,
+    customName?: string
+  ) => Promise<void>;
+}> = ({ task, hasFfmpeg, onClose, onConfirm }) => {
+  const [selectedFormat, setSelectedFormat] = useState(
+    task.mediaFormat || (task.mediaAudioOnly ? "audio_m4a" : "best")
+  );
+  const [audioOnly, setAudioOnly] = useState(task.mediaAudioOnly);
+  const [customName, setCustomName] = useState(task.name);
+  const [submitting, setSubmitting] = useState(false);
+
+  const handleConfirm = async () => {
+    setSubmitting(true);
+    try {
+      await onConfirm(selectedFormat, audioOnly, customName.trim() || undefined);
+      onClose();
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <ModalShell
+      title={`选择清晰度 / 音轨 · ${formatMediaSiteLabel(task.mediaSite)}`}
+      icon={<SlidersHorizontal className="w-4 h-4 text-sky-400" />}
+      onClose={onClose}
+    >
+      <div className="space-y-3.5 text-[13px]">
+        <div className="flex items-center justify-between gap-2 text-[12px] text-[#9fb0cc]">
+          <span className="truncate font-medium text-[#e6edf3]" title={task.name}>
+            {task.name}
+          </span>
+          <span className="shrink-0 tabular-nums">
+            时长: {formatDuration(task.mediaDuration)}
+          </span>
+        </div>
+
+        <div>
+          <label className="block text-[#9fb0cc] mb-1">保存文件名</label>
+          <input
+            type="text"
+            value={customName}
+            onChange={(e) => setCustomName(e.target.value)}
+            className="w-full px-3 py-1.5 rounded-lg bg-[#0f141f] border border-[#27344d] text-[#e6edf3] focus:outline-none focus:border-sky-500"
+          />
+        </div>
+
+        {/* 快捷预设 */}
+        <div className="grid grid-cols-3 gap-1.5">
+          {QUALITY_PRESETS.map((p) => {
+            const active = selectedFormat === p.id;
+            return (
+              <button
+                key={p.id}
+                type="button"
+                onClick={() => {
+                  setSelectedFormat(p.id);
+                  setAudioOnly(p.audioOnly);
+                }}
+                className={`py-1.5 px-2 rounded-lg text-[12px] border transition-colors cursor-pointer ${
+                  active
+                    ? "bg-sky-500/20 border-sky-500 text-sky-200 font-medium"
+                    : "bg-[#101622] border-[#243047] text-[#94a3b8] hover:text-white"
+                }`}
+              >
+                {p.label}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* 已解析的可用音视频流清单 */}
+        {task.mediaFormats.length > 0 && (
+          <div>
+            <div className="text-[11.5px] text-[#8d9cb5] mb-1.5">
+              已探测到 {task.mediaFormats.length} 条可用音视频轨道（
+              {hasFfmpeg ? "将自动用 FFmpeg 合并音视频" : "未检测到 FFmpeg，建议选含音视频的合流或单轨"}
+              ）
+            </div>
+            <div className="max-h-[220px] overflow-y-auto space-y-1.5 pr-1">
+              {task.mediaFormats.map((f) => {
+                const selector =
+                  f.hasVideo && !f.hasAudio && hasFfmpeg
+                    ? `${f.formatId}+bestaudio/best`
+                    : f.formatId;
+                const active =
+                  selectedFormat === selector || selectedFormat === f.formatId;
+                return (
+                  <button
+                    key={f.formatId}
+                    type="button"
+                    onClick={() => {
+                      setSelectedFormat(selector);
+                      setAudioOnly(!f.hasVideo && f.hasAudio);
+                    }}
+                    className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg border text-left transition-colors cursor-pointer ${
+                      active
+                        ? "bg-sky-500/20 border-sky-500 text-sky-100"
+                        : "bg-[#101622] border-[#222e45] hover:border-[#344668] text-[#dce5f4]"
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      {f.hasVideo ? (
+                        <Film className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                      ) : (
+                        <Music className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                      )}
+                      <span className="font-semibold">{f.resolution}</span>
+                      <span className="text-[11px] uppercase px-1.5 py-0.5 rounded bg-[#1b2436] text-[#9fb0cc]">
+                        {f.ext}
+                      </span>
+                      <span className="text-[11px] text-[#7c8ba4] truncate">
+                        {f.hasVideo && f.hasAudio
+                          ? "音视频合流"
+                          : f.hasVideo
+                          ? `视频轨 (${f.vcodec.split(".")[0]})`
+                          : `音频轨 (${f.acodec.split(".")[0]})`}
+                        {f.formatNote ? ` · ${f.formatNote}` : ""}
+                      </span>
+                    </div>
+                    <span className="text-[11.5px] text-[#8d9cb5] shrink-0 tabular-nums">
+                      {f.filesize
+                        ? formatBytes(f.filesize)
+                        : f.tbr
+                        ? `${Math.round(f.tbr)} kbps`
+                        : f.formatId}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        <div className="flex justify-end gap-2 pt-2">
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-4 py-2 rounded-lg bg-[#1a2233] text-[#b4c2d9] cursor-pointer"
+          >
+            稍后
+          </button>
+          <button
+            type="button"
+            disabled={submitting}
+            onClick={handleConfirm}
+            className="px-5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-medium cursor-pointer"
+          >
+            {submitting ? "正在启动..." : "开始下载"}
+          </button>
+        </div>
+      </div>
     </ModalShell>
   );
 };
@@ -539,6 +996,54 @@ export const SettingsModal: React.FC<{
           </div>
         </div>
 
+        {/* 在线音视频 yt-dlp / FFmpeg 配置 */}
+        <div className="pt-2 border-t border-[#1e283b] space-y-3">
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-[#9fb0cc] mb-1">
+                在线视频默认画质
+              </label>
+              <select
+                value={form.mediaDefaultQuality}
+                onChange={(e) =>
+                  setForm({ ...form, mediaDefaultQuality: e.target.value })
+                }
+                className="w-full px-3 py-2 rounded-lg bg-[#0f141f] border border-[#27344d] text-[#e6edf3]"
+              >
+                {QUALITY_PRESETS.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-[#9fb0cc] mb-1">
+                自定义 yt-dlp 路径（留空自动查找）
+              </label>
+              <input
+                type="text"
+                value={form.ytdlpPath}
+                onChange={(e) => setForm({ ...form, ytdlpPath: e.target.value })}
+                placeholder="自动检测内置或系统 PATH"
+                className="w-full px-3 py-2 rounded-lg bg-[#0f141f] border border-[#27344d] text-[#e6edf3]"
+              />
+            </div>
+          </div>
+          <div>
+            <label className="block text-[#9fb0cc] mb-1">
+              自定义 FFmpeg 路径（留空自动查找，用于 1080P/4K 音视频混流）
+            </label>
+            <input
+              type="text"
+              value={form.ffmpegPath}
+              onChange={(e) => setForm({ ...form, ffmpegPath: e.target.value })}
+              placeholder="自动检测内置或系统 PATH"
+              className="w-full px-3 py-2 rounded-lg bg-[#0f141f] border border-[#27344d] text-[#e6edf3]"
+            />
+          </div>
+        </div>
+
         <div className="grid grid-cols-2 gap-3 pt-1">
           <label className="flex items-center gap-2 text-[#c5d0e3] cursor-pointer">
             <input
@@ -583,6 +1088,17 @@ export const SettingsModal: React.FC<{
               className="accent-blue-500"
             />
             <span>网页磁力与裸 Hash 智能识别</span>
+          </label>
+          <label className="flex items-center gap-2 text-[#c5d0e3] cursor-pointer col-span-2">
+            <input
+              type="checkbox"
+              checked={form.mediaSniffing}
+              onChange={(e) =>
+                setForm({ ...form, mediaSniffing: e.target.checked })
+              }
+              className="accent-blue-500"
+            />
+            <span>启用浏览器在线音视频侦测（YouTube / X / 哔哩哔哩 / 抖音 / M3U8）</span>
           </label>
         </div>
 
@@ -690,7 +1206,7 @@ const ModalShell: React.FC<{
     onClick={onClose}
   >
     <div
-      className="w-full max-w-[560px] rounded-2xl bg-[#131a27] border border-[#27344d] shadow-2xl overflow-hidden"
+      className="w-full max-w-[580px] rounded-2xl bg-[#131a27] border border-[#27344d] shadow-2xl overflow-hidden"
       onClick={(e) => e.stopPropagation()}
     >
       <div className="flex items-center justify-between px-5 py-3.5 border-b border-[#202b40] bg-[#161e2e]">
@@ -706,7 +1222,7 @@ const ModalShell: React.FC<{
           <X className="w-4 h-4" />
         </button>
       </div>
-      <div className="p-5">{children}</div>
+      <div className="p-5 max-h-[82vh] overflow-y-auto">{children}</div>
     </div>
   </div>
 );

@@ -1,4 +1,4 @@
-export type TaskKind = "http" | "magnet" | "torrent";
+export type TaskKind = "http" | "magnet" | "torrent" | "media";
 
 export type TaskStatus =
   | "queued"
@@ -36,6 +36,44 @@ export interface TrackerInfo {
   peers: number;
 }
 
+export interface MediaFormatItem {
+  formatId: string;
+  ext: string;
+  resolution: string;
+  width: number | null;
+  height: number | null;
+  fps: number | null;
+  vcodec: string;
+  acodec: string;
+  abr: number | null;
+  tbr: number | null;
+  filesize: number | null;
+  formatNote: string;
+  hasVideo: boolean;
+  hasAudio: boolean;
+}
+
+export interface MediaProbeResult {
+  url: string;
+  webpageUrl: string;
+  site: string;
+  title: string;
+  uploader: string | null;
+  durationSeconds: number | null;
+  thumbnail: string | null;
+  extractor: string;
+  formats: MediaFormatItem[];
+}
+
+export interface MediaToolchainStatus {
+  ytdlpFound: boolean;
+  ytdlpPath: string | null;
+  ytdlpVersion: string | null;
+  ffmpegFound: boolean;
+  ffmpegPath: string | null;
+  ffmpegVersion: string | null;
+}
+
 export interface DownloadTask {
   id: string;
   kind: TaskKind;
@@ -69,6 +107,12 @@ export interface DownloadTask {
   seeds: number;
   files: TaskFileEntry[];
   trackers: TrackerInfo[];
+  mediaSite: string | null;
+  mediaFormat: string | null;
+  mediaAudioOnly: boolean;
+  mediaThumbnail: string | null;
+  mediaDuration: number | null;
+  mediaFormats: MediaFormatItem[];
   createdAt: number;
   updatedAt: number;
 }
@@ -88,6 +132,10 @@ export interface AppSettings {
   smartMagnetDetect: boolean;
   takeoverBrowserDownloads: boolean;
   minTakeoverSizeKb: number;
+  mediaSniffing: boolean;
+  mediaDefaultQuality: string;
+  ytdlpPath: string;
+  ffmpegPath: string;
 }
 
 export interface GlobalTelemetry {

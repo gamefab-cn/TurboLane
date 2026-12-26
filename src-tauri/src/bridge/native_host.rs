@@ -9,7 +9,7 @@ const MAX_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeTaskPayload {
-    /// "http" | "magnet" | "torrent_base64"
+    /// "http" | "magnet" | "torrent_base64" | "media"
     pub kind: String,
     pub url: Option<String>,
     pub filename: Option<String>,
@@ -17,6 +17,16 @@ pub struct NativeTaskPayload {
     pub headers: HashMap<String, String>,
     pub torrent_base64: Option<String>,
     pub task_id: Option<String>,
+    #[serde(default)]
+    pub media_site: Option<String>,
+    #[serde(default)]
+    pub format_selector: Option<String>,
+    #[serde(default)]
+    pub audio_only: Option<bool>,
+    #[serde(default)]
+    pub select_format: Option<bool>,
+    #[serde(default)]
+    pub cookies_txt: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -21,10 +21,15 @@
    - **PT 私有种子自动保护**：检测到 `private = 1` 时自动路由至独立私有会话，强制禁用 DHT 与 LSD。
    - 以标准化小写 InfoHash 作为全局唯一主键去重。
 
-4. **内置 Manifest V3 浏览器扩展与一键安装**
+4. **在线视频与音频侦测下载（参考 `yt-dlp`）**
+   - 浏览器扩展自动识别 **YouTube、X (Twitter)、哔哩哔哩、抖音**（含推荐流 `modal_id`）、TikTok、小红书、快手、Vimeo、Twitch 等主流视频页面，并在右下角提供悬浮快捷下载条（选画质 / 最高画质 / 仅音频）。
+   - 被动监听网络响应头，实时嗅探网页中的 **HLS (`.m3u8`)、DASH (`.mpd`)、MP4/WebM/M4A/MP3** 等音视频流与 DOM `<video>`/`<audio>` 元素；自动导出 Netscape 格式登录态 Cookie（不落盘 SQLite，下载完毕即刻销毁临时文件）。
+   - 桌面端集成 `yt-dlp` + `FFmpeg` 解析与混流引擎（支持客户端内一键安装/更新官方 `yt-dlp`），支持多清晰度（4K/1080P/720P）选择、仅音频提取（M4A/MP3）、限速、暂停与 `.part` 断点续传（严格跳过 DRM 加密流）。
+
+5. **内置 Manifest V3 浏览器扩展与一键安装**
    - 拦截大文件与 `.torrent` 下载，提取 Cookie / Referer / User-Agent，登录态 `.torrent` 自动 Base64 直传客户端。
-   - 四层识别：标准 `magnet:` 点击拦截（按住 `Alt` 临时放行）、纯文本磁力注入按钮、上下文相关裸 InfoHash 智能识别、划词右键补全与整页嗅探批量推送。
-   - 客户端内一键注册 Chrome / Edge / Firefox Native Messaging Host 及系统 `magnet:` / `.torrent` 协议关联（Windows 写入 `HKCU`，无需管理员权限）。
+   - 四层磁力识别：标准 `magnet:` 点击拦截（按住 `Alt` 临时放行）、纯文本磁力注入按钮、上下文相关裸 InfoHash 智能识别、划词右键补全与整页嗅探批量推送。
+   - 客户端内一键注册 Chrome / Edge / Brave / Firefox Native Messaging Host 及系统 `magnet:` / `.torrent` 协议关联（Windows 写入 `HKCU`，无需管理员权限）。
 
 ## 目录结构
 

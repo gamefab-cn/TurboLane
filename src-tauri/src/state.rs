@@ -3,10 +3,11 @@ use crate::core::bt_engine::{detect_private_torrent, parse_magnet_hints, BtEngin
 use crate::core::buffer_pool::BufferPool;
 use crate::core::disk_io::{unique_path_if_needed, DiskIoEngine};
 use crate::core::http_engine::HttpEngine;
+use crate::core::media_engine::{detect_media_site, validate_format_selector, MediaEngine};
 use crate::core::rate_limiter::RateLimiter;
 use crate::core::{
     normalize_info_hash, resolve_safe_path, sanitize_filename, AppSettings, ChunkCellState,
-    DownloadTask, GlobalTelemetry, TaskKind, TaskStatus,
+    DownloadTask, GlobalTelemetry, MediaProbeResult, MediaToolchainStatus, TaskKind, TaskStatus,
 };
 use crate::db::Database;
 use base64::Engine as _;
@@ -17,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use tokio::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-/// 全局应用核心状态（持有任务表、缓冲池、限速器、HTTP/BT 引擎与 SQLite）
+/// 全局应用核心状态（持有任务表、缓冲池、限速器、HTTP/BT/音视频引擎与 SQLite）
 pub struct AppState {
     pub db: Database,
     pub disk_io: DiskIoEngine,
@@ -25,8 +26,11 @@ pub struct AppState {
     pub rate_limiter: RateLimiter,
     pub http_engine: Arc<HttpEngine>,
     pub bt_engine: Arc<BtEngine>,
+    pub media_engine: Arc<MediaEngine>,
     pub tasks: Arc<Mutex<HashMap<String, DownloadTask>>>,
     pub cancellations: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    /// 仅保存在内存中的在线视频 Cookie（不落盘 SQLite，保障隐私安全）
+    pub media_cookies: Arc<Mutex<HashMap<String, String>>>,
     pub settings: Arc<Mutex<AppSettings>>,
     pub speed_sparkline: Arc<Mutex<Vec<u64>>>,
     pub native_host_running: Arc<AtomicBool>,
@@ -54,6 +58,7 @@ impl AppState {
             db.clone(),
         ));
         let bt_engine = Arc::new(BtEngine::new(PathBuf::from(&settings.download_dir), db.clone()));
+        let media_engine = Arc::new(MediaEngine::new(data_dir, db.clone()));
 
         let loaded = db.load_all_tasks().unwrap_or_default();
         let mut map = HashMap::new();
@@ -68,8 +73,10 @@ impl AppState {
             rate_limiter,
             http_engine,
             bt_engine,
+            media_engine,
             tasks: Arc::new(Mutex::new(map)),
             cancellations: Arc::new(Mutex::new(HashMap::new())),
+            media_cookies: Arc::new(Mutex::new(HashMap::new())),
             settings: Arc::new(Mutex::new(settings)),
             speed_sparkline: Arc::new(Mutex::new(vec![0; 24])),
             native_host_running: Arc::new(AtomicBool::new(false)),
@@ -223,6 +230,12 @@ impl AppState {
             seeds: 0,
             files: Vec::new(),
             trackers: Vec::new(),
+            media_site: None,
+            media_format: None,
+            media_audio_only: false,
+            media_thumbnail: None,
+            media_duration: None,
+            media_formats: Vec::new(),
             created_at: now,
             updated_at: now,
         };
@@ -306,6 +319,12 @@ impl AppState {
             seeds: 0,
             files: Vec::new(),
             trackers,
+            media_site: None,
+            media_format: None,
+            media_audio_only: false,
+            media_thumbnail: None,
+            media_duration: None,
+            media_formats: Vec::new(),
             created_at: now,
             updated_at: now,
         };
@@ -406,6 +425,12 @@ impl AppState {
             seeds: 0,
             files: Vec::new(),
             trackers: Vec::new(),
+            media_site: None,
+            media_format: None,
+            media_audio_only: false,
+            media_thumbnail: None,
+            media_duration: None,
+            media_formats: Vec::new(),
             created_at: now,
             updated_at: now,
         };
@@ -435,6 +460,257 @@ impl AppState {
         });
 
         Ok(task)
+    }
+
+    /// 检测 yt-dlp 与 FFmpeg 工具链状态
+    pub async fn get_media_toolchain_status(&self) -> MediaToolchainStatus {
+        let settings = self.settings.lock().unwrap().clone();
+        self.media_engine
+            .detect_toolchain(&settings.ytdlp_path, &settings.ffmpeg_path)
+            .await
+    }
+
+    /// 一键下载并安装官方 yt-dlp 到应用数据目录
+    pub async fn install_ytdlp(&self) -> Result<MediaToolchainStatus, String> {
+        self.media_engine.install_ytdlp().await
+    }
+
+    /// 探测在线视频/音频元数据与可选清晰度格式（YouTube / X / Bilibili / 抖音等）
+    pub async fn probe_media_url(
+        &self,
+        url: String,
+        headers: HashMap<String, String>,
+        cookies_txt: Option<String>,
+    ) -> Result<MediaProbeResult, String> {
+        let settings = self.settings.lock().unwrap().clone();
+        self.media_engine
+            .probe_media(
+                &url,
+                &headers,
+                cookies_txt.as_deref(),
+                &settings.ytdlp_path,
+            )
+            .await
+    }
+
+    /// 创建在线音视频任务（支持直接按预设下载，或先探测格式等待用户在弹窗选择清晰度/音频）
+    pub async fn add_media_task(
+        self: &Arc<Self>,
+        url: String,
+        title: Option<String>,
+        save_dir: Option<String>,
+        media_site: Option<String>,
+        format_selector: Option<String>,
+        audio_only: bool,
+        select_format: bool,
+        headers: HashMap<String, String>,
+        cookies_txt: Option<String>,
+    ) -> Result<DownloadTask, String> {
+        let parsed = url::Url::parse(url.trim()).map_err(|e| format!("URL 格式非法: {e}"))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err("仅支持 http:// 或 https:// 在线音视频链接".to_string());
+        }
+
+        let settings = self.settings.lock().unwrap().clone();
+        let target_dir = PathBuf::from(
+            save_dir
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| settings.download_dir.clone()),
+        );
+        let site = media_site
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| detect_media_site(url.trim()));
+
+        let chosen_format = format_selector
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                if audio_only {
+                    "audio_m4a".to_string()
+                } else {
+                    settings.media_default_quality.clone()
+                }
+            });
+        let validated_format = validate_format_selector(&chosen_format)?;
+
+        let display_name = title
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| sanitize_filename(&s))
+            .unwrap_or_else(|| "在线音视频任务".to_string());
+
+        let now = chrono::Utc::now().timestamp();
+        let task_id = uuid::Uuid::new_v4().to_string();
+        let initial_status = if select_format {
+            TaskStatus::MetadataFetching
+        } else {
+            TaskStatus::Queued
+        };
+
+        // 移除 headers 中可能重复的敏感 Cookie 字段后持久化（Cookie 仅存于内存 media_cookies 中）
+        let mut persisted_headers = headers.clone();
+        let header_cookie = persisted_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+            .map(|(k, v)| (k.clone(), v.clone()));
+        if let Some((cookie_key, _)) = &header_cookie {
+            persisted_headers.remove(cookie_key);
+        }
+
+        let effective_cookies_txt = cookies_txt
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                header_cookie.and_then(|(_, raw)| {
+                    crate::core::media_engine::raw_cookie_header_to_netscape(url.trim(), &raw)
+                })
+            });
+
+        if let Some(ref c) = effective_cookies_txt {
+            self.media_cookies
+                .lock()
+                .unwrap()
+                .insert(task_id.clone(), c.clone());
+        }
+
+        let task = DownloadTask {
+            id: task_id.clone(),
+            kind: TaskKind::Media,
+            name: display_name,
+            url: url.trim().to_string(),
+            save_dir: target_dir.to_string_lossy().to_string(),
+            save_path: target_dir.to_string_lossy().to_string(),
+            total_size: 0,
+            downloaded_size: 0,
+            uploaded_size: 0,
+            download_speed: 0,
+            upload_speed: 0,
+            disk_write_speed: 0,
+            eta_seconds: None,
+            status: initial_status,
+            error_message: None,
+            threads: settings.default_threads.clamp(1, 8),
+            active_threads: 0,
+            supports_range: true,
+            etag: None,
+            last_modified: None,
+            headers: persisted_headers,
+            segments: Vec::new(),
+            chunk_map: vec![ChunkCellState::Pending; 100],
+            speed_history: Vec::new(),
+            buffered_bytes: 0,
+            info_hash: None,
+            is_private: false,
+            sequential: false,
+            peers: 0,
+            seeds: 0,
+            files: Vec::new(),
+            trackers: Vec::new(),
+            media_site: Some(site),
+            media_format: Some(validated_format),
+            media_audio_only: audio_only,
+            media_thumbnail: None,
+            media_duration: None,
+            media_formats: Vec::new(),
+            created_at: now,
+            updated_at: now,
+        };
+
+        self.db.upsert_task(&task)?;
+        self.tasks
+            .lock()
+            .unwrap()
+            .insert(task_id.clone(), task.clone());
+
+        if select_format {
+            // 两阶段：后台异步探测可用清晰度/音频轨道，就绪后进入 AwaitingFileSelection
+            let state_clone = self.clone();
+            let tid = task_id.clone();
+            let probe_url = url.trim().to_string();
+            let probe_headers = headers;
+            tokio::spawn(async move {
+                let cookies = state_clone.media_cookies.lock().unwrap().get(&tid).cloned();
+                let ytdlp_path = state_clone.settings.lock().unwrap().ytdlp_path.clone();
+                match state_clone
+                    .media_engine
+                    .probe_media(&probe_url, &probe_headers, cookies.as_deref(), &ytdlp_path)
+                    .await
+                {
+                    Ok(probe) => {
+                        let updated = {
+                            let mut guard = state_clone.tasks.lock().unwrap();
+                            if let Some(t) = guard.get_mut(&tid) {
+                                if !probe.title.trim().is_empty() {
+                                    t.name = sanitize_filename(&probe.title);
+                                }
+                                t.media_site = Some(probe.site);
+                                t.media_thumbnail = probe.thumbnail;
+                                t.media_duration = probe.duration_seconds;
+                                t.media_formats = probe.formats;
+                                t.status = TaskStatus::AwaitingFileSelection;
+                                t.error_message = None;
+                                t.updated_at = chrono::Utc::now().timestamp();
+                                Some(t.clone())
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(t) = updated {
+                            let _ = state_clone.db.upsert_task(&t);
+                        }
+                    }
+                    Err(e) => {
+                        let updated = {
+                            let mut guard = state_clone.tasks.lock().unwrap();
+                            if let Some(t) = guard.get_mut(&tid) {
+                                t.status = TaskStatus::Error;
+                                t.error_message = Some(e);
+                                t.updated_at = chrono::Utc::now().timestamp();
+                                Some(t.clone())
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(t) = updated {
+                            let _ = state_clone.db.upsert_task(&t);
+                        }
+                    }
+                }
+            });
+        } else {
+            self.spawn_media_runner(task_id);
+        }
+
+        Ok(task)
+    }
+
+    /// 确认在线音视频任务的清晰度/音频格式并启动下载
+    pub async fn confirm_media_format(
+        self: &Arc<Self>,
+        task_id: &str,
+        format_selector: String,
+        audio_only: bool,
+        custom_name: Option<String>,
+    ) -> Result<(), String> {
+        let validated = validate_format_selector(&format_selector)?;
+        let updated = {
+            let mut guard = self.tasks.lock().unwrap();
+            let Some(t) = guard.get_mut(task_id) else {
+                return Err("任务不存在".to_string());
+            };
+            if t.kind != TaskKind::Media {
+                return Err("仅在线音视频任务支持格式选择".to_string());
+            }
+            if let Some(name) = custom_name.filter(|s| !s.trim().is_empty()) {
+                t.name = sanitize_filename(&name);
+            }
+            t.media_format = Some(validated);
+            t.media_audio_only = audio_only;
+            t.status = TaskStatus::Queued;
+            t.error_message = None;
+            t.updated_at = chrono::Utc::now().timestamp();
+            t.clone()
+        };
+        self.db.upsert_task(&updated)?;
+        self.spawn_media_runner(task_id.to_string());
+        Ok(())
     }
 
     /// 确认 BT/磁力文件勾选并开始下载
@@ -472,7 +748,7 @@ impl AppState {
         };
 
         match kind {
-            TaskKind::Http => {
+            TaskKind::Http | TaskKind::Media => {
                 if let Some(tok) = self.cancellations.lock().unwrap().remove(task_id) {
                     tok.cancel();
                 }
@@ -532,6 +808,9 @@ impl AppState {
             TaskKind::Http => {
                 self.spawn_http_runner(task_id.to_string());
             }
+            TaskKind::Media => {
+                self.spawn_media_runner(task_id.to_string());
+            }
             TaskKind::Magnet | TaskKind::Torrent => {
                 self.bt_engine.resume_task(task_id).await?;
                 let mut guard = self.tasks.lock().unwrap();
@@ -543,29 +822,43 @@ impl AppState {
         Ok(())
     }
 
-    /// 刷新已过期 HTTP 任务的下载 URL 与请求头（Cookie/Referer）并自动续传
+    /// 刷新已过期 HTTP/Media 任务的下载 URL 与请求头（Cookie/Referer）并自动续传
     pub async fn refresh_task_link(
         self: &Arc<Self>,
         task_id: &str,
         new_url: String,
         new_headers: HashMap<String, String>,
     ) -> Result<(), String> {
-        let updated = {
+        let (updated, kind) = {
             let mut guard = self.tasks.lock().unwrap();
             let Some(t) = guard.get_mut(task_id) else {
                 return Err("任务不存在".to_string());
             };
-            t.url = new_url;
+            t.url = new_url.clone();
             for (k, v) in new_headers {
-                t.headers.insert(k, v);
+                if t.kind == TaskKind::Media && k.eq_ignore_ascii_case("cookie") {
+                    if let Some(ns) =
+                        crate::core::media_engine::raw_cookie_header_to_netscape(&new_url, &v)
+                    {
+                        self.media_cookies
+                            .lock()
+                            .unwrap()
+                            .insert(task_id.to_string(), ns);
+                    }
+                } else {
+                    t.headers.insert(k, v);
+                }
             }
             t.status = TaskStatus::Queued;
             t.error_message = None;
             t.updated_at = chrono::Utc::now().timestamp();
-            t.clone()
+            (t.clone(), t.kind.clone())
         };
         self.db.upsert_task(&updated)?;
-        self.spawn_http_runner(task_id.to_string());
+        match kind {
+            TaskKind::Media => self.spawn_media_runner(task_id.to_string()),
+            _ => self.spawn_http_runner(task_id.to_string()),
+        }
         Ok(())
     }
 
@@ -573,11 +866,17 @@ impl AppState {
         if let Some(tok) = self.cancellations.lock().unwrap().remove(task_id) {
             tok.cancel();
         }
+        self.media_cookies.lock().unwrap().remove(task_id);
         let removed = self.tasks.lock().unwrap().remove(task_id);
         if let Some(task) = removed {
             match task.kind {
                 TaskKind::Http => {
                     if delete_files {
+                        let _ = std::fs::remove_file(&task.save_path);
+                    }
+                }
+                TaskKind::Media => {
+                    if delete_files && task.save_path != task.save_dir {
                         let _ = std::fs::remove_file(&task.save_path);
                     }
                 }
@@ -622,6 +921,38 @@ impl AppState {
 
         tokio::spawn(async move {
             engine.run_task(tid.clone(), tasks, cancel).await;
+            cancellations.lock().unwrap().remove(&tid);
+        });
+    }
+
+    fn spawn_media_runner(self: &Arc<Self>, task_id: String) {
+        let cancel = CancellationToken::new();
+        {
+            let mut map = self.cancellations.lock().unwrap();
+            if let Some(old) = map.insert(task_id.clone(), cancel.clone()) {
+                old.cancel();
+            }
+        }
+
+        let engine = self.media_engine.clone();
+        let tasks = self.tasks.clone();
+        let cancellations = self.cancellations.clone();
+        let cookies = self.media_cookies.lock().unwrap().get(&task_id).cloned();
+        let settings = self.settings.lock().unwrap().clone();
+        let tid = task_id.clone();
+
+        tokio::spawn(async move {
+            engine
+                .run_task(
+                    tid.clone(),
+                    tasks,
+                    cookies,
+                    settings.ytdlp_path,
+                    settings.ffmpeg_path,
+                    settings.max_download_speed_kbps,
+                    cancel,
+                )
+                .await;
             cancellations.lock().unwrap().remove(&tid);
         });
     }
@@ -715,6 +1046,41 @@ impl AppState {
                     },
                 }
             }
+            "PROBE_MEDIA" => {
+                let parsed: Result<NativeTaskPayload, _> = serde_json::from_value(msg.payload);
+                match parsed {
+                    Ok(p) => {
+                        let Some(url) = p.url else {
+                            return NativeResponse {
+                                ok: false,
+                                resp_type: "ERROR".to_string(),
+                                message: Some("缺少待解析的视频链接".to_string()),
+                                data: None,
+                            };
+                        };
+                        match self.probe_media_url(url, p.headers, p.cookies_txt).await {
+                            Ok(probe) => NativeResponse {
+                                ok: true,
+                                resp_type: "MEDIA_PROBED".to_string(),
+                                message: Some(format!("解析成功: {}", probe.title)),
+                                data: serde_json::to_value(probe).ok(),
+                            },
+                            Err(e) => NativeResponse {
+                                ok: false,
+                                resp_type: "ERROR".to_string(),
+                                message: Some(e),
+                                data: None,
+                            },
+                        }
+                    }
+                    Err(e) => NativeResponse {
+                        ok: false,
+                        resp_type: "ERROR".to_string(),
+                        message: Some(e.to_string()),
+                        data: None,
+                    },
+                }
+            }
             other => NativeResponse {
                 ok: false,
                 resp_type: "ERROR".to_string(),
@@ -743,6 +1109,43 @@ impl AppState {
                         ok: true,
                         resp_type: "TASK_ADDED".to_string(),
                         message: Some(format!("已创建 HTTP 任务: {}", task.name)),
+                        data: Some(serde_json::json!({ "taskId": task.id })),
+                    },
+                    Err(e) => NativeResponse {
+                        ok: false,
+                        resp_type: "ERROR".to_string(),
+                        message: Some(e),
+                        data: None,
+                    },
+                }
+            }
+            "media" => {
+                let Some(url) = p.url else {
+                    return NativeResponse {
+                        ok: false,
+                        resp_type: "ERROR".to_string(),
+                        message: Some("在线音视频任务缺少 url".to_string()),
+                        data: None,
+                    };
+                };
+                match self
+                    .add_media_task(
+                        url,
+                        p.filename,
+                        None,
+                        p.media_site,
+                        p.format_selector,
+                        p.audio_only.unwrap_or(false),
+                        p.select_format.unwrap_or(false),
+                        p.headers,
+                        p.cookies_txt,
+                    )
+                    .await
+                {
+                    Ok(task) => NativeResponse {
+                        ok: true,
+                        resp_type: "TASK_ADDED".to_string(),
+                        message: Some(format!("已创建音视频任务: {}", task.name)),
                         data: Some(serde_json::json!({ "taskId": task.id })),
                     },
                     Err(e) => NativeResponse {

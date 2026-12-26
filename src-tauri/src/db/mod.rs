@@ -46,6 +46,12 @@ impl Database {
                 sequential INTEGER NOT NULL DEFAULT 0,
                 files_json TEXT NOT NULL DEFAULT '[]',
                 trackers_json TEXT NOT NULL DEFAULT '[]',
+                media_site TEXT,
+                media_format TEXT,
+                media_audio_only INTEGER NOT NULL DEFAULT 0,
+                media_thumbnail TEXT,
+                media_duration INTEGER,
+                media_formats_json TEXT NOT NULL DEFAULT '[]',
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
             );
@@ -71,6 +77,18 @@ impl Database {
             ",
         )
         .map_err(|e| format!("初始化数据库表结构失败: {e}"))?;
+
+        // 兼容旧版数据库平滑迁移新增的在线音视频列
+        for alter in [
+            "ALTER TABLE tasks ADD COLUMN media_site TEXT",
+            "ALTER TABLE tasks ADD COLUMN media_format TEXT",
+            "ALTER TABLE tasks ADD COLUMN media_audio_only INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE tasks ADD COLUMN media_thumbnail TEXT",
+            "ALTER TABLE tasks ADD COLUMN media_duration INTEGER",
+            "ALTER TABLE tasks ADD COLUMN media_formats_json TEXT NOT NULL DEFAULT '[]'",
+        ] {
+            let _ = conn.execute(alter, []);
+        }
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -117,18 +135,24 @@ impl Database {
         let headers_json = serde_json::to_string(&task.headers).unwrap_or_else(|_| "{}".into());
         let files_json = serde_json::to_string(&task.files).unwrap_or_else(|_| "[]".into());
         let trackers_json = serde_json::to_string(&task.trackers).unwrap_or_else(|_| "[]".into());
+        let media_formats_json =
+            serde_json::to_string(&task.media_formats).unwrap_or_else(|_| "[]".into());
 
         conn.execute(
             "INSERT INTO tasks (
                 id, kind, name, url, save_dir, save_path, total_size, downloaded_size,
                 uploaded_size, status, error_message, threads, supports_range, etag,
                 last_modified, headers_json, info_hash, is_private, sequential,
-                files_json, trackers_json, created_at, updated_at
+                files_json, trackers_json,
+                media_site, media_format, media_audio_only, media_thumbnail, media_duration, media_formats_json,
+                created_at, updated_at
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
                 ?9, ?10, ?11, ?12, ?13, ?14,
                 ?15, ?16, ?17, ?18, ?19,
-                ?20, ?21, ?22, ?23
+                ?20, ?21,
+                ?22, ?23, ?24, ?25, ?26, ?27,
+                ?28, ?29
              )
              ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
@@ -150,6 +174,12 @@ impl Database {
                 sequential = excluded.sequential,
                 files_json = excluded.files_json,
                 trackers_json = excluded.trackers_json,
+                media_site = excluded.media_site,
+                media_format = excluded.media_format,
+                media_audio_only = excluded.media_audio_only,
+                media_thumbnail = excluded.media_thumbnail,
+                media_duration = excluded.media_duration,
+                media_formats_json = excluded.media_formats_json,
                 updated_at = excluded.updated_at",
             params![
                 task.id,
@@ -173,6 +203,12 @@ impl Database {
                 task.sequential as i32,
                 files_json,
                 trackers_json,
+                task.media_site,
+                task.media_format,
+                task.media_audio_only as i32,
+                task.media_thumbnail,
+                task.media_duration.map(|d| d as i64),
+                media_formats_json,
                 task.created_at,
                 task.updated_at,
             ],
@@ -226,7 +262,9 @@ impl Database {
                 "SELECT id, kind, name, url, save_dir, save_path, total_size, downloaded_size,
                         uploaded_size, status, error_message, threads, supports_range, etag,
                         last_modified, headers_json, info_hash, is_private, sequential,
-                        files_json, trackers_json, created_at, updated_at
+                        files_json, trackers_json,
+                        media_site, media_format, media_audio_only, media_thumbnail, media_duration, media_formats_json,
+                        created_at, updated_at
                  FROM tasks ORDER BY created_at DESC",
             )
             .map_err(|e| e.to_string())?;
@@ -238,6 +276,7 @@ impl Database {
                 let headers_json: String = row.get(15)?;
                 let files_json: String = row.get(19)?;
                 let trackers_json: String = row.get(20)?;
+                let media_formats_json: String = row.get::<_, Option<String>>(26)?.unwrap_or_else(|| "[]".into());
 
                 let kind: TaskKind =
                     serde_json::from_str(&format!("\"{kind_str}\"")).unwrap_or(TaskKind::Http);
@@ -257,6 +296,7 @@ impl Database {
                     serde_json::from_str(&files_json).unwrap_or_default();
                 let trackers: Vec<TrackerInfo> =
                     serde_json::from_str(&trackers_json).unwrap_or_default();
+                let media_formats = serde_json::from_str(&media_formats_json).unwrap_or_default();
 
                 Ok(DownloadTask {
                     id: row.get(0)?,
@@ -291,8 +331,14 @@ impl Database {
                     seeds: 0,
                     files,
                     trackers,
-                    created_at: row.get(21)?,
-                    updated_at: row.get(22)?,
+                    media_site: row.get(21)?,
+                    media_format: row.get(22)?,
+                    media_audio_only: row.get::<_, Option<i32>>(23)?.unwrap_or(0) != 0,
+                    media_thumbnail: row.get(24)?,
+                    media_duration: row.get::<_, Option<i64>>(25)?.map(|d| d.max(0) as u64),
+                    media_formats,
+                    created_at: row.get(27)?,
+                    updated_at: row.get(28)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -412,6 +458,12 @@ mod tests {
             seeds: 0,
             files: vec![],
             trackers: vec![],
+            media_site: None,
+            media_format: None,
+            media_audio_only: false,
+            media_thumbnail: None,
+            media_duration: None,
+            media_formats: vec![],
             created_at: 100,
             updated_at: 200,
         };

@@ -13,7 +13,13 @@ import type {
   DownloadTask,
   GlobalTelemetry,
 } from "../types/download";
-import { formatBytes, formatSpeedZero } from "../utils/format";
+import {
+  formatBytes,
+  formatDuration,
+  formatMediaQualityLabel,
+  formatMediaSiteLabel,
+  formatSpeedZero,
+} from "../utils/format";
 
 type DetailTab = "chunks" | "buffer" | "files" | "tracker";
 
@@ -213,6 +219,11 @@ export const TaskDetailPanel: React.FC<TaskDetailPanelProps> = ({
               <div className="text-[12px] text-[#98a8c2] tabular-nums">
                 {task.kind === "http"
                   ? `${task.activeThreads > 0 ? task.activeThreads : task.threads} 活跃线程`
+                  : task.kind === "media"
+                  ? `yt-dlp · ${formatMediaSiteLabel(task.mediaSite)} · ${formatMediaQualityLabel(
+                      task.mediaFormat,
+                      task.mediaAudioOnly
+                    )}`
                   : `${task.peers} 活跃节点`}
                 <span className="mx-2 text-[#3c4a63]">|</span>
                 分块大小: {settings.blockSizeMb}MB
@@ -376,7 +387,7 @@ export const TaskDetailPanel: React.FC<TaskDetailPanelProps> = ({
         </div>
       )}
 
-      {/* Tab 3: 文件列表（支持 BT/磁力文件勾选与边下边播） */}
+      {/* Tab 3: 文件列表（支持 HTTP / 在线音视频 / BT 文件勾选与边下边播） */}
       {activeTab === "files" && (
         <div className="rounded-xl bg-[#131925] border border-[#222c40] p-4 flex-1 min-h-0 overflow-y-auto">
           {task.kind === "http" ? (
@@ -392,6 +403,31 @@ export const TaskDetailPanel: React.FC<TaskDetailPanelProps> = ({
                 <div className="truncate" title={task.url}>
                   源地址: {task.url}
                 </div>
+              </div>
+            </div>
+          ) : task.kind === "media" ? (
+            <div className="space-y-2.5 text-[12.5px]">
+              <div className="flex items-center gap-2 text-[#e6edf3]">
+                <HardDrive className="w-4 h-4 text-sky-400" />
+                <span className="font-medium truncate" title={task.savePath}>
+                  {task.savePath}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-2 text-[#8d9cb5] pt-1">
+                <div>平台来源: {formatMediaSiteLabel(task.mediaSite)}</div>
+                <div>
+                  画质 / 音轨: {formatMediaQualityLabel(task.mediaFormat, task.mediaAudioOnly)}
+                </div>
+                <div>时长: {formatDuration(task.mediaDuration)}</div>
+                <div>已探测轨道数: {task.mediaFormats.length || "自动匹配"}</div>
+                <div className="col-span-2 truncate" title={task.url}>
+                  视频页面: {task.url}
+                </div>
+                {task.errorMessage && (
+                  <div className="col-span-2 text-rose-400">
+                    错误详情: {task.errorMessage}
+                  </div>
+                )}
               </div>
             </div>
           ) : task.files.length === 0 ? (
@@ -440,6 +476,8 @@ export const TaskDetailPanel: React.FC<TaskDetailPanelProps> = ({
             <div className="text-[12px] text-[#7c8ba4]">
               {task.kind === "http"
                 ? "HTTP 多线程任务不使用 BitTorrent Tracker。"
+                : task.kind === "media"
+                ? "在线音视频任务由 yt-dlp + FFmpeg 引擎解析并下载。"
                 : "当前种子主要通过 DHT / PEX 发现节点，暂无显式 Tracker 条目。"}
             </div>
           ) : (

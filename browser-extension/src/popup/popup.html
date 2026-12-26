@@ -8,7 +8,7 @@
         box-sizing: border-box;
       }
       body {
-        width: 360px;
+        width: 392px;
         margin: 0;
         padding: 14px;
         background: #0f141e;
@@ -49,23 +49,107 @@
       .prefs {
         display: flex;
         justify-content: space-between;
-        gap: 8px;
+        gap: 6px;
         padding: 8px 10px;
         border-radius: 8px;
         background: #151d2c;
         border: 1px solid #222e45;
         margin-bottom: 10px;
-        font-size: 12px;
+        font-size: 11.5px;
       }
       .prefs label {
         display: flex;
         align-items: center;
-        gap: 5px;
+        gap: 4px;
         cursor: pointer;
         color: #c5d1e5;
+        white-space: nowrap;
+      }
+      .hero-card {
+        display: none;
+        flex-direction: column;
+        gap: 8px;
+        padding: 10px 11px;
+        border-radius: 10px;
+        background: linear-gradient(135deg, rgba(37, 99, 235, 0.16), rgba(16, 185, 129, 0.1));
+        border: 1px solid rgba(59, 130, 246, 0.35);
+        margin-bottom: 10px;
+      }
+      .hero-card.visible {
+        display: flex;
+      }
+      .hero-top {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        min-width: 0;
+      }
+      .hero-title {
+        font-size: 12.5px;
+        font-weight: 600;
+        color: #f1f5f9;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        flex: 1;
+      }
+      .hero-actions {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 6px;
+      }
+      .hero-btn {
+        padding: 6px 8px;
+        border-radius: 7px;
+        border: 1px solid transparent;
+        font-size: 11.5px;
+        font-weight: 600;
+        cursor: pointer;
+        color: #fff;
+      }
+      .hero-btn.primary {
+        background: #2563eb;
+      }
+      .hero-btn.primary:hover {
+        background: #3b82f6;
+      }
+      .hero-btn.success {
+        background: #059669;
+      }
+      .hero-btn.success:hover {
+        background: #10b981;
+      }
+      .hero-btn.secondary {
+        background: #1e293b;
+        border-color: #334155;
+        color: #dce5f4;
+      }
+      .hero-btn.secondary:hover {
+        background: #273549;
+      }
+      .tabs {
+        display: flex;
+        gap: 6px;
+        margin-bottom: 8px;
+      }
+      .tab-btn {
+        flex: 1;
+        padding: 5px 8px;
+        border-radius: 7px;
+        border: 1px solid #222e45;
+        background: #141b29;
+        color: #8d9cb5;
+        font-size: 11.5px;
+        cursor: pointer;
+      }
+      .tab-btn.active {
+        background: rgba(37, 99, 235, 0.2);
+        border-color: rgba(59, 130, 246, 0.55);
+        color: #93c5fd;
+        font-weight: 600;
       }
       .list {
-        max-height: 240px;
+        max-height: 230px;
         overflow-y: auto;
         display: flex;
         flex-direction: column;
@@ -98,9 +182,16 @@
       .item-left {
         display: flex;
         align-items: center;
-        gap: 8px;
+        gap: 7px;
         min-width: 0;
         flex: 1;
+      }
+      .item-meta {
+        min-width: 0;
+        flex: 1;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
       }
       .item-label {
         overflow: hidden;
@@ -109,16 +200,49 @@
         font-size: 12px;
         color: #dce5f4;
       }
+      .item-sub {
+        font-size: 10.5px;
+        color: #7c8ba4;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
       .tag {
         font-size: 10px;
-        padding: 1px 5px;
+        font-weight: 600;
+        padding: 2px 5px;
         border-radius: 4px;
         background: rgba(59, 130, 246, 0.18);
         color: #60a5fa;
         flex-shrink: 0;
       }
+      .tag.youtube {
+        background: rgba(239, 68, 68, 0.2);
+        color: #f87171;
+      }
+      .tag.bilibili {
+        background: rgba(236, 72, 153, 0.2);
+        color: #f472b6;
+      }
+      .tag.douyin {
+        background: rgba(45, 212, 191, 0.18);
+        color: #2dd4bf;
+      }
+      .tag.x {
+        background: rgba(148, 163, 184, 0.22);
+        color: #e2e8f0;
+      }
+      .tag.media {
+        background: rgba(16, 185, 129, 0.18);
+        color: #34d399;
+      }
+      .btn-group {
+        display: flex;
+        gap: 4px;
+        flex-shrink: 0;
+      }
       .btn-sm {
-        padding: 3px 8px;
+        padding: 4px 8px;
         border-radius: 5px;
         border: none;
         background: #2563eb;
@@ -130,23 +254,30 @@
       .btn-sm:hover {
         background: #3b82f6;
       }
+      .btn-sm.ghost {
+        background: #1e293b;
+        color: #cbd5e1;
+      }
+      .btn-sm.ghost:hover {
+        background: #2c3a52;
+      }
       .footer {
         display: flex;
+        gap: 6px;
         align-items: center;
-        justify-content: space-between;
         margin-top: 10px;
         padding-top: 10px;
         border-top: 1px solid #1e283b;
       }
       .btn-primary {
-        width: 100%;
-        padding: 8px 12px;
+        flex: 1;
+        padding: 8px 10px;
         border-radius: 8px;
         border: none;
         background: #2563eb;
         color: #fff;
         font-weight: 600;
-        font-size: 12.5px;
+        font-size: 12px;
         cursor: pointer;
       }
       .btn-primary:hover {
@@ -156,11 +287,26 @@
         opacity: 0.45;
         cursor: not-allowed;
       }
+      .btn-outline {
+        padding: 8px 10px;
+        border-radius: 8px;
+        border: 1px solid #2b3954;
+        background: #151d2c;
+        color: #cbd5e1;
+        font-size: 12px;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      .btn-outline:hover {
+        background: #1e293d;
+        color: #fff;
+      }
       .empty {
         text-align: center;
-        padding: 24px 10px;
+        padding: 20px 10px;
         color: #7787a2;
         font-size: 12px;
+        line-height: 1.6;
       }
       .msg {
         margin-top: 8px;
@@ -181,13 +327,42 @@
 
     <div class="prefs">
       <label>
+        <input id="pref-media" type="checkbox" checked />
+        音视频侦测
+      </label>
+      <label>
         <input id="pref-takeover" type="checkbox" checked />
-        接管浏览器下载
+        接管下载
       </label>
       <label>
         <input id="pref-magnet" type="checkbox" checked />
-        磁力智能识别
+        磁力识别
       </label>
+    </div>
+
+    <!-- 识别到 YouTube / X / 哔哩哔哩 / 抖音等视频页面时的快捷操作卡 -->
+    <div id="hero-card" class="hero-card">
+      <div class="hero-top">
+        <span id="hero-site-tag" class="tag">VIDEO</span>
+        <span id="hero-title" class="hero-title"></span>
+      </div>
+      <div class="hero-actions">
+        <button id="hero-btn-probe" class="hero-btn primary" type="button">
+          选择画质
+        </button>
+        <button id="hero-btn-best" class="hero-btn success" type="button">
+          最高画质
+        </button>
+        <button id="hero-btn-audio" class="hero-btn secondary" type="button">
+          仅音频
+        </button>
+      </div>
+    </div>
+
+    <div class="tabs">
+      <button id="tab-all" class="tab-btn active" type="button">全部</button>
+      <button id="tab-media" class="tab-btn" type="button">音视频</button>
+      <button id="tab-bt" class="tab-btn" type="button">磁力 / 种子</button>
     </div>
 
     <div id="resource-list" class="list">
@@ -195,8 +370,11 @@
     </div>
 
     <div class="footer">
+      <button id="probe-current-btn" class="btn-outline" type="button" title="使用 yt-dlp 解析当前网页视频">
+        解析当前页
+      </button>
       <button id="push-all-btn" class="btn-primary" disabled>
-        一键批量推送至 TurboLane
+        批量推送至 TurboLane
       </button>
     </div>
     <div id="feedback-msg" class="msg"></div>

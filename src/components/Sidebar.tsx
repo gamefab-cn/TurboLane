@@ -2,13 +2,14 @@ import React from "react";
 import {
   CheckCircle2,
   CircleArrowDown,
+  Film,
   List,
   Magnet,
   Puzzle,
 } from "lucide-react";
 import type { GlobalTelemetry } from "../types/download";
 
-export type NavFilter = "all" | "downloading" | "completed" | "bt";
+export type NavFilter = "all" | "downloading" | "completed" | "media" | "bt";
 
 interface SidebarProps {
   activeFilter: NavFilter;
@@ -19,6 +20,7 @@ interface SidebarProps {
     all: number;
     downloading: number;
     completed: number;
+    media: number;
     bt: number;
   };
   telemetry: GlobalTelemetry;
@@ -55,6 +57,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
       label: "已完成",
       icon: <CheckCircle2 className="w-4 h-4" />,
       count: counts.completed,
+    },
+    {
+      id: "media",
+      label: "在线音视频",
+      icon: <Film className="w-4 h-4" />,
+      count: counts.media,
     },
     {
       id: "bt",

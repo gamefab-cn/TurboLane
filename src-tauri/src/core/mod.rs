@@ -2,6 +2,7 @@ pub mod bt_engine;
 pub mod buffer_pool;
 pub mod disk_io;
 pub mod http_engine;
+pub mod media_engine;
 pub mod rate_limiter;
 
 use serde::{Deserialize, Serialize};
@@ -15,6 +16,7 @@ pub enum TaskKind {
     Http,
     Magnet,
     Torrent,
+    Media,
 }
 
 /// 任务生命周期状态
@@ -74,6 +76,53 @@ pub struct TrackerInfo {
     pub peers: u32,
 }
 
+/// 在线音视频单个可用流/格式条目（参考 yt-dlp formats）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaFormatItem {
+    pub format_id: String,
+    pub ext: String,
+    pub resolution: String,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub fps: Option<f64>,
+    pub vcodec: String,
+    pub acodec: String,
+    pub abr: Option<f64>,
+    pub tbr: Option<f64>,
+    pub filesize: Option<u64>,
+    pub format_note: String,
+    pub has_video: bool,
+    pub has_audio: bool,
+}
+
+/// 在线音视频探测结果
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaProbeResult {
+    pub url: String,
+    pub webpage_url: String,
+    pub site: String,
+    pub title: String,
+    pub uploader: Option<String>,
+    pub duration_seconds: Option<u64>,
+    pub thumbnail: Option<String>,
+    pub extractor: String,
+    pub formats: Vec<MediaFormatItem>,
+}
+
+/// yt-dlp / FFmpeg 工具链状态
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaToolchainStatus {
+    pub ytdlp_found: bool,
+    pub ytdlp_path: Option<String>,
+    pub ytdlp_version: Option<String>,
+    pub ffmpeg_found: bool,
+    pub ffmpeg_path: Option<String>,
+    pub ffmpeg_version: Option<String>,
+}
+
 /// 任务完整视图模型（前后端共享）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -111,8 +160,29 @@ pub struct DownloadTask {
     pub seeds: u32,
     pub files: Vec<TaskFileEntry>,
     pub trackers: Vec<TrackerInfo>,
+    // 在线音视频（yt-dlp）专有字段
+    #[serde(default)]
+    pub media_site: Option<String>,
+    #[serde(default)]
+    pub media_format: Option<String>,
+    #[serde(default)]
+    pub media_audio_only: bool,
+    #[serde(default)]
+    pub media_thumbnail: Option<String>,
+    #[serde(default)]
+    pub media_duration: Option<u64>,
+    #[serde(default)]
+    pub media_formats: Vec<MediaFormatItem>,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_media_quality() -> String {
+    "best".to_string()
 }
 
 /// 全局应用设置
@@ -133,6 +203,14 @@ pub struct AppSettings {
     pub smart_magnet_detect: bool,
     pub takeover_browser_downloads: bool,
     pub min_takeover_size_kb: u64,
+    #[serde(default = "default_true")]
+    pub media_sniffing: bool,
+    #[serde(default = "default_media_quality")]
+    pub media_default_quality: String,
+    #[serde(default)]
+    pub ytdlp_path: String,
+    #[serde(default)]
+    pub ffmpeg_path: String,
 }
 
 impl Default for AppSettings {
@@ -156,6 +234,10 @@ impl Default for AppSettings {
             smart_magnet_detect: true,
             takeover_browser_downloads: true,
             min_takeover_size_kb: 1024,
+            media_sniffing: true,
+            media_default_quality: "best".to_string(),
+            ytdlp_path: String::new(),
+            ffmpeg_path: String::new(),
         }
     }
 }

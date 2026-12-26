@@ -4,6 +4,8 @@ import type {
   BrowserIntegrationStatus,
   DownloadTask,
   GlobalTelemetry,
+  MediaProbeResult,
+  MediaToolchainStatus,
 } from "../types/download";
 
 export function isTauriRuntime(): boolean {
@@ -70,6 +72,64 @@ export const api = {
       filename: params.filename || null,
       saveDir: params.saveDir || null,
       sequential: params.sequential ?? false,
+    });
+  },
+
+  getMediaToolchainStatus(): Promise<MediaToolchainStatus> {
+    return invoke<MediaToolchainStatus>("get_media_toolchain_status");
+  },
+
+  installYtdlp(): Promise<MediaToolchainStatus> {
+    return invoke<MediaToolchainStatus>("install_ytdlp");
+  },
+
+  probeMediaUrl(params: {
+    url: string;
+    headers?: Record<string, string>;
+    cookiesTxt?: string;
+  }): Promise<MediaProbeResult> {
+    return invoke<MediaProbeResult>("probe_media_url", {
+      url: params.url,
+      headers: params.headers ?? null,
+      cookiesTxt: params.cookiesTxt ?? null,
+    });
+  },
+
+  addMediaTask(params: {
+    url: string;
+    title?: string;
+    saveDir?: string;
+    mediaSite?: string;
+    formatSelector?: string;
+    audioOnly?: boolean;
+    selectFormat?: boolean;
+    headers?: Record<string, string>;
+    cookiesTxt?: string;
+  }): Promise<DownloadTask> {
+    return invoke<DownloadTask>("add_media_task", {
+      url: params.url,
+      title: params.title || null,
+      saveDir: params.saveDir || null,
+      mediaSite: params.mediaSite || null,
+      formatSelector: params.formatSelector || null,
+      audioOnly: params.audioOnly ?? false,
+      selectFormat: params.selectFormat ?? false,
+      headers: params.headers ?? null,
+      cookiesTxt: params.cookiesTxt ?? null,
+    });
+  },
+
+  confirmMediaFormat(params: {
+    taskId: string;
+    formatSelector: string;
+    audioOnly: boolean;
+    customName?: string;
+  }): Promise<void> {
+    return invoke<void>("confirm_media_format", {
+      taskId: params.taskId,
+      formatSelector: params.formatSelector,
+      audioOnly: params.audioOnly,
+      customName: params.customName || null,
     });
   },
 
