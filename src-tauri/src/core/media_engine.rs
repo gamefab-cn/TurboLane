@@ -401,10 +401,38 @@ fn parse_opt_percent(s: &str) -> Option<f64> {
         .map(|v| v.clamp(0.0, 100.0))
 }
 
+fn strip_ansi_escapes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for nc in chars.by_ref() {
+                    if nc.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// 解析自定义 `--progress-template` 输出行：
 /// `TL_PROG|<downloaded>|<total>|<total_est>|<speed>|<eta>|<pct>`
 pub fn parse_progress_line(line: &str) -> Option<ParsedProgress> {
-    let rest = line.trim().strip_prefix("TL_PROG|")?;
+    let clean = strip_ansi_escapes(line);
+    // 兼容部分环境下行内残留的 `\r` 回车刷新
+    let segment = clean
+        .rsplit('\r')
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .unwrap_or("");
+    let idx = segment.find("TL_PROG|")?;
+    let rest = &segment[idx + "TL_PROG|".len()..];
     let parts: Vec<&str> = rest.split('|').collect();
     if parts.len() < 6 {
         return None;
@@ -412,14 +440,23 @@ pub fn parse_progress_line(line: &str) -> Option<ParsedProgress> {
     let downloaded_bytes = parse_opt_u64(parts[0]).unwrap_or(0);
     let total_exact = parse_opt_u64(parts[1]).unwrap_or(0);
     let total_est = parse_opt_u64(parts[2]).unwrap_or(0);
-    let total_bytes = if total_exact > 0 {
+    let speed_bps = parse_opt_u64(parts[3]).unwrap_or(0);
+    let eta_seconds = parse_opt_u64(parts[4]);
+    let percent = parse_opt_percent(parts[5]);
+
+    let mut total_bytes = if total_exact > 0 {
         total_exact
     } else {
         total_est
     };
-    let speed_bps = parse_opt_u64(parts[3]).unwrap_or(0);
-    let eta_seconds = parse_opt_u64(parts[4]);
-    let percent = parse_opt_percent(parts[5]);
+    // 若 HLS/DASH 仅返回百分比与已下载字节，按比例反推总大小，确保前端进度条实时推进而非停在 0%
+    if total_bytes == 0 {
+        if let Some(pct) = percent {
+            if pct > 0.1 && downloaded_bytes > 0 {
+                total_bytes = ((downloaded_bytes as f64) / (pct / 100.0)).round() as u64;
+            }
+        }
+    }
 
     Some(ParsedProgress {
         downloaded_bytes,
@@ -1439,8 +1476,14 @@ impl MediaEngine {
         cancel: &CancellationToken,
     ) -> AttemptOutcome {
         let mut cmd = Command::new(ytdlp_bin);
+        cmd.env("PYTHONUNBUFFERED", "1");
         cmd.args([
+            "--progress",
             "--newline",
+            "--color",
+            "never",
+            "--progress-delta",
+            "0.25",
             "--continue",
             "--no-playlist",
             "--encoding",
@@ -1499,11 +1542,27 @@ impl MediaEngine {
         let stderr_lines = Arc::new(Mutex::new(Vec::<String>::new()));
         let final_path_holder = Arc::new(Mutex::new(None::<String>));
 
+        // 启用 --print 时 yt-dlp 会将 --progress 进度行写入 stderr，因此 stdout 与 stderr 均解析进度/最终路径
         let stderr_buf = stderr_lines.clone();
+        let tasks_for_err = tasks.clone();
+        let db_for_err = self.db.clone();
+        let tid_for_err = task_id.to_string();
+        let final_holder_err = final_path_holder.clone();
         let stderr_handle = tokio::spawn(async move {
+            let mut last_persist = std::time::Instant::now();
             if let Some(err) = stderr {
                 let mut lines = BufReader::new(err).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
+                    if handle_ytdlp_progress_or_final_line(
+                        &line,
+                        &tid_for_err,
+                        &tasks_for_err,
+                        &db_for_err,
+                        &final_holder_err,
+                        &mut last_persist,
+                    ) {
+                        continue;
+                    }
                     let trimmed = line.trim();
                     if !trimmed.is_empty() {
                         let mut list = stderr_buf.lock().unwrap();
@@ -1525,54 +1584,14 @@ impl MediaEngine {
             if let Some(out) = stdout {
                 let mut lines = BufReader::new(out).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    if let Some(final_path) = line.trim().strip_prefix("TL_FINAL|") {
-                        if !final_path.trim().is_empty() {
-                            *final_holder_out.lock().unwrap() = Some(final_path.trim().to_string());
-                        }
-                        continue;
-                    }
-                    if let Some(prog) = parse_progress_line(&line) {
-                        let mut guard = tasks_for_out.lock().unwrap();
-                        if let Some(t) = guard.get_mut(&tid_for_out) {
-                            t.downloaded_size = prog.downloaded_bytes;
-                            if prog.total_bytes > 0 {
-                                t.total_size = prog.total_bytes;
-                            }
-                            t.download_speed = prog.speed_bps;
-                            t.disk_write_speed = prog.speed_bps;
-                            t.eta_seconds = prog.eta_seconds;
-                            t.speed_history.push(prog.speed_bps);
-                            if t.speed_history.len() > 40 {
-                                t.speed_history.remove(0);
-                            }
-
-                            let pct = prog.percent.unwrap_or_else(|| {
-                                if t.total_size > 0 {
-                                    (t.downloaded_size as f64 / t.total_size as f64) * 100.0
-                                } else {
-                                    0.0
-                                }
-                            });
-                            let filled = ((pct / 100.0) * 100.0).floor() as usize;
-                            t.chunk_map = (0..100)
-                                .map(|i| {
-                                    if i < filled {
-                                        ChunkCellState::Flushed
-                                    } else if i == filled && filled < 100 {
-                                        ChunkCellState::Downloading
-                                    } else {
-                                        ChunkCellState::Pending
-                                    }
-                                })
-                                .collect();
-                            t.updated_at = chrono::Utc::now().timestamp();
-
-                            if last_persist.elapsed() >= std::time::Duration::from_secs(1) {
-                                let _ = db_for_out.upsert_task(t);
-                                last_persist = std::time::Instant::now();
-                            }
-                        }
-                    }
+                    let _ = handle_ytdlp_progress_or_final_line(
+                        &line,
+                        &tid_for_out,
+                        &tasks_for_out,
+                        &db_for_out,
+                        &final_holder_out,
+                        &mut last_persist,
+                    );
                 }
             }
         });
@@ -1746,6 +1765,96 @@ enum AttemptOutcome {
     Failed(String),
 }
 
+/// 统一处理 yt-dlp 的 stdout/stderr 中的进度、后处理与最终路径行；返回 true 表示已消费，不计入报错日志
+fn handle_ytdlp_progress_or_final_line(
+    line: &str,
+    task_id: &str,
+    tasks: &Arc<Mutex<HashMap<String, DownloadTask>>>,
+    db: &Database,
+    final_path_holder: &Arc<Mutex<Option<String>>>,
+    last_persist: &mut std::time::Instant,
+) -> bool {
+    let trimmed = line.trim();
+    if let Some(final_path) = trimmed.strip_prefix("TL_FINAL|") {
+        if !final_path.trim().is_empty() {
+            *final_path_holder.lock().unwrap() = Some(final_path.trim().to_string());
+        }
+        return true;
+    }
+
+    if let Some(post_status) = trimmed.strip_prefix("TL_POST|") {
+        // FFmpeg 混流/转码后处理阶段：将进度保持在 99%，避免混流期间进度归零或卡住
+        if post_status.trim().eq_ignore_ascii_case("started") {
+            let mut guard = tasks.lock().unwrap();
+            if let Some(t) = guard.get_mut(task_id) {
+                if t.total_size > 0 && t.downloaded_size < t.total_size {
+                    t.downloaded_size = t.total_size.saturating_sub(1);
+                }
+                t.download_speed = 0;
+                t.disk_write_speed = 0;
+                t.eta_seconds = Some(0);
+                t.chunk_map = (0..100)
+                    .map(|i| {
+                        if i < 99 {
+                            ChunkCellState::Flushed
+                        } else {
+                            ChunkCellState::Buffered
+                        }
+                    })
+                    .collect();
+                t.updated_at = chrono::Utc::now().timestamp();
+            }
+        }
+        return true;
+    }
+
+    if let Some(prog) = parse_progress_line(line) {
+        let mut guard = tasks.lock().unwrap();
+        if let Some(t) = guard.get_mut(task_id) {
+            t.downloaded_size = prog.downloaded_bytes;
+            if prog.total_bytes > 0 {
+                t.total_size = prog.total_bytes;
+            }
+            t.download_speed = prog.speed_bps;
+            t.disk_write_speed = prog.speed_bps;
+            t.eta_seconds = prog.eta_seconds;
+            t.speed_history.push(prog.speed_bps);
+            if t.speed_history.len() > 40 {
+                t.speed_history.remove(0);
+            }
+
+            let pct = prog.percent.unwrap_or_else(|| {
+                if t.total_size > 0 {
+                    (t.downloaded_size as f64 / t.total_size as f64) * 100.0
+                } else {
+                    0.0
+                }
+            });
+            let filled = ((pct / 100.0) * 100.0).floor().clamp(0.0, 100.0) as usize;
+            t.chunk_map = (0..100)
+                .map(|i| {
+                    if i < filled {
+                        ChunkCellState::Flushed
+                    } else if i == filled && filled < 100 {
+                        ChunkCellState::Downloading
+                    } else {
+                        ChunkCellState::Pending
+                    }
+                })
+                .collect();
+            t.updated_at = chrono::Utc::now().timestamp();
+
+            if last_persist.elapsed() >= std::time::Duration::from_secs(1) {
+                let _ = db.upsert_task(t);
+                *last_persist = std::time::Instant::now();
+            }
+        }
+        return true;
+    }
+
+    false
+}
+
 fn extract_ytdlp_error_from_stderr(stderr: &str) -> String {
     let lines: Vec<&str> = stderr
         .lines()
@@ -1899,6 +2008,16 @@ mod tests {
         let p2 = parse_progress_line("TL_PROG|2048|NA|8192|512|12|25.0%").unwrap();
         assert_eq!(p2.total_bytes, 8192);
         assert_eq!(p2.percent, Some(25.0));
+
+        // 含 ANSI 颜色转义、\r 回车以及 total 为 NA 但百分比有效的场景
+        let p3 = parse_progress_line(
+            "\r\x1b[0;94mTL_PROG|5000000|NA|NA|2500000|2|\x1b[0;92m 50.0%\x1b[0m",
+        )
+        .unwrap();
+        assert_eq!(p3.downloaded_bytes, 5_000_000);
+        assert_eq!(p3.total_bytes, 10_000_000);
+        assert_eq!(p3.speed_bps, 2_500_000);
+        assert_eq!(p3.percent, Some(50.0));
     }
 
     #[test]
