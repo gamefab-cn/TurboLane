@@ -63,19 +63,14 @@ jobs:
               src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
               src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
 
-          - label: macOS Apple Silicon (aarch64)
+          - label: macOS (Apple Silicon & Intel)
             os: macos-latest
             target: aarch64-apple-darwin
-            artifact_name: turbolane-macos-arm64
+            extra_target: x86_64-apple-darwin
+            artifact_name: turbolane-macos
             bundle_paths: |
               src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
               src-tauri/target/aarch64-apple-darwin/release/bundle/macos/*.app.tar.gz
-
-          - label: macOS Intel (x86_64)
-            os: macos-latest
-            target: x86_64-apple-darwin
-            artifact_name: turbolane-macos-x64
-            bundle_paths: |
               src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg
               src-tauri/target/x86_64-apple-darwin/release/bundle/macos/*.app.tar.gz
 
@@ -102,7 +97,7 @@ jobs:
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.extra_target && format('{0},{1}', matrix.target, matrix.extra_target) || matrix.target }}
 
       - name: Cache Rust cargo & build artifacts
         uses: swatinem/rust-cache@v2
@@ -139,13 +134,20 @@ jobs:
           APPIMAGE_EXTRACT_AND_RUN: 1
         run: npx tauri build --target ${{ matrix.target }}
 
-      - name: Archive macOS .app bundle for direct download
+      - name: Build extra macOS target (${{ matrix.extra_target }})
+        if: matrix.extra_target != ''
+        run: npx tauri build --target ${{ matrix.extra_target }}
+
+      - name: Archive macOS .app bundles for direct download
         if: matrix.os == 'macos-latest'
         run: |
-          APP_DIR="src-tauri/target/${{ matrix.target }}/release/bundle/macos"
-          if [ -d "$APP_DIR/TurboLane.app" ]; then
-            tar -czf "$APP_DIR/TurboLane-${{ matrix.target }}.app.tar.gz" -C "$APP_DIR" TurboLane.app
-          fi
+          for T in "${{ matrix.target }}" "${{ matrix.extra_target }}"; do
+            [ -z "$T" ] && continue
+            APP_DIR="src-tauri/target/$T/release/bundle/macos"
+            if [ -d "$APP_DIR/TurboLane.app" ]; then
+              tar -czf "$APP_DIR/TurboLane-$T.app.tar.gz" -C "$APP_DIR" TurboLane.app
+            fi
+          done
 
       - name: Upload platform installers
         uses: actions/upload-artifact@v4
