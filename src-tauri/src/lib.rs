@@ -143,6 +143,9 @@ pub fn run() {
 
             let state = AppState::initialize(data_dir)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            state
+                .media_engine
+                .set_resource_dir(app.path().resource_dir().ok());
 
             // 启动本地单实例 IPC 服务端（Unix Socket / Windows Named Pipe）
             let ipc_state = state.clone();

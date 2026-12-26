@@ -129,10 +129,17 @@ jobs:
           npm run build:all
           cargo test --manifest-path src-tauri/Cargo.toml
 
+      - name: Fetch bundled yt-dlp & FFmpeg (${{ matrix.target }})
+        run: node scripts/fetch-media-bins.mjs --target ${{ matrix.target }}
+
       - name: Build Tauri bundles (${{ matrix.target }})
         env:
           APPIMAGE_EXTRACT_AND_RUN: 1
         run: npx tauri build --target ${{ matrix.target }}
+
+      - name: Fetch bundled yt-dlp & FFmpeg (${{ matrix.extra_target }})
+        if: matrix.extra_target != ''
+        run: node scripts/fetch-media-bins.mjs --target ${{ matrix.extra_target }}
 
       - name: Build extra macOS target (${{ matrix.extra_target }})
         if: matrix.extra_target != ''

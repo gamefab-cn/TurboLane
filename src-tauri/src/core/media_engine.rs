@@ -673,19 +673,49 @@ pub struct MediaNetworkOptions {
 /// 在线音视频下载引擎（基于 yt-dlp + FFmpeg + JS 运行时，支持断点续传、智能回退重试、限速与实时进度）
 pub struct MediaEngine {
     data_dir: PathBuf,
+    resource_dir: Mutex<Option<PathBuf>>,
     db: Database,
 }
 
 impl MediaEngine {
     pub fn new(data_dir: PathBuf, db: Database) -> Self {
-        Self { data_dir, db }
+        Self {
+            data_dir,
+            resource_dir: Mutex::new(None),
+            db,
+        }
+    }
+
+    /// 注入 Tauri 打包资源目录，以便直接定位安装包内置的 yt-dlp / FFmpeg 二进制文件
+    pub fn set_resource_dir(&self, dir: Option<PathBuf>) {
+        *self.resource_dir.lock().unwrap() = dir;
     }
 
     pub fn managed_bin_dir(&self) -> PathBuf {
         self.data_dir.join("bin")
     }
 
-    /// 查找可执行文件（优先级：用户配置路径 -> AppData/bin -> PATH -> 常见目录）
+    fn bundled_bin_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        if let Some(res_dir) = self.resource_dir.lock().unwrap().clone() {
+            dirs.push(res_dir.join("resources").join("bin"));
+            dirs.push(res_dir.join("bin"));
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                dirs.push(dir.join("resources").join("bin"));
+                dirs.push(dir.join("bin"));
+                dirs.push(dir.join("../Resources/resources/bin"));
+                dirs.push(dir.join("../Resources/bin"));
+                dirs.push(dir.join("../lib/TurboLane/resources/bin"));
+                dirs.push(dir.join("../lib/turbolane/resources/bin"));
+            }
+        }
+        dirs.push(PathBuf::from("src-tauri/resources/bin"));
+        dirs
+    }
+
+    /// 查找可执行文件（优先级：用户配置路径 -> AppData/bin(用户更新版) -> 安装包内置 resources/bin -> PATH -> 常见目录）
     pub fn find_binary(&self, name: &str, custom_path: &str) -> Option<PathBuf> {
         let custom = custom_path.trim();
         if !custom.is_empty() {
@@ -704,6 +734,14 @@ impl MediaEngine {
         let managed = self.managed_bin_dir().join(&exe_name);
         if managed.is_file() {
             return Some(managed);
+        }
+
+        // 安装包内置二进制文件（无需手动下载，开箱即用）
+        for dir in self.bundled_bin_dirs() {
+            let cand = dir.join(&exe_name);
+            if cand.is_file() {
+                return Some(cand);
+            }
         }
 
         if let Some(paths) = std::env::var_os("PATH") {
@@ -1953,5 +1991,36 @@ mod tests {
             "WARNING: something\nERROR: [youtube] xyz: Sign in to confirm you're not a bot\n",
         );
         assert!(extracted.starts_with("ERROR:"));
+    }
+
+    #[test]
+    fn test_find_binary_bundled_and_managed_priority() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let res_dir = dir.path().join("res");
+        let bundled_dir = res_dir.join("resources").join("bin");
+        std::fs::create_dir_all(&bundled_dir).unwrap();
+        let db = Database::open(&dir.path().join("test.db")).unwrap();
+
+        let engine = MediaEngine::new(data_dir.clone(), db);
+        engine.set_resource_dir(Some(res_dir));
+
+        let exe_name = if cfg!(windows) {
+            "turbolane-fake-tool.exe"
+        } else {
+            "turbolane-fake-tool"
+        };
+        let bundled_tool = bundled_dir.join(exe_name);
+        std::fs::write(&bundled_tool, b"bundled").unwrap();
+
+        // 优先从安装包 resources/bin 找到内置工具
+        assert_eq!(engine.find_binary("turbolane-fake-tool", ""), Some(bundled_tool));
+
+        // 用户手动更新到 AppData/bin 后，更新版本优先于安装包内置版本
+        let managed_dir = data_dir.join("bin");
+        std::fs::create_dir_all(&managed_dir).unwrap();
+        let managed_tool = managed_dir.join(exe_name);
+        std::fs::write(&managed_tool, b"managed").unwrap();
+        assert_eq!(engine.find_binary("turbolane-fake-tool", ""), Some(managed_tool));
     }
 }
