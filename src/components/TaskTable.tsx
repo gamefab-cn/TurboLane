@@ -37,6 +37,7 @@ interface TaskTableProps {
   onOpenFileSelection: (task: DownloadTask) => void;
   onOpenRefreshLink: (task: DownloadTask) => void;
   onOpenTaskFolder: (task: DownloadTask) => void;
+  onRetryTask?: (task: DownloadTask) => void;
   onDeleteTask: (task: DownloadTask) => void;
 }
 
@@ -167,6 +168,7 @@ export const TaskTable: React.FC<TaskTableProps> = ({
   onOpenFileSelection,
   onOpenRefreshLink,
   onOpenTaskFolder,
+  onRetryTask,
   onDeleteTask,
 }) => {
   const allChecked = tasks.length > 0 && tasks.every((t) => checkedIds.has(t.id));
@@ -359,8 +361,21 @@ export const TaskTable: React.FC<TaskTableProps> = ({
                   {formatEta(task.etaSeconds, task.status)}
                 </div>
 
-                {/* 快捷操作：打开所在文件夹 + 移除任务 */}
+                {/* 快捷操作：出错重试 + 打开所在文件夹 + 移除任务 */}
                 <div className="flex items-center justify-end gap-1">
+                  {task.status === "error" && onRetryTask && (
+                    <button
+                      type="button"
+                      title="重新尝试下载此任务"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onRetryTask(task);
+                      }}
+                      className="p-1 rounded hover:bg-sky-500/20 text-sky-400 hover:text-sky-300 transition-all cursor-pointer"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                    </button>
+                  )}
                   <button
                     type="button"
                     title="打开文件所在文件夹"

@@ -72,6 +72,10 @@ export interface MediaToolchainStatus {
   ffmpegFound: boolean;
   ffmpegPath: string | null;
   ffmpegVersion: string | null;
+  jsRuntimeFound: boolean;
+  jsRuntimeKind: string | null;
+  jsRuntimePath: string | null;
+  jsRuntimeVersion: string | null;
 }
 
 export interface DownloadTask {
@@ -136,6 +140,9 @@ export interface AppSettings {
   mediaDefaultQuality: string;
   ytdlpPath: string;
   ffmpegPath: string;
+  mediaProxyUrl: string;
+  mediaDirectCnSites: boolean;
+  mediaCookiesBrowser: string;
   tgApiId: number;
   tgApiHash: string;
   tgProxyUrl: string;

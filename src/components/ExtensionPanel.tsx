@@ -18,6 +18,8 @@ interface ExtensionPanelProps {
   onOpenExtensionDir: () => Promise<void>;
   onRegisterProtocols: () => Promise<void>;
   onInstallYtdlp: () => Promise<void>;
+  onInstallDeno: () => Promise<void>;
+  onInstallFfmpeg: () => Promise<void>;
   onToggleSetting: (
     key: "smartMagnetDetect" | "takeoverBrowserDownloads" | "mediaSniffing",
     value: boolean
@@ -32,6 +34,8 @@ export const ExtensionPanel: React.FC<ExtensionPanelProps> = ({
   onOpenExtensionDir,
   onRegisterProtocols,
   onInstallYtdlp,
+  onInstallDeno,
+  onInstallFfmpeg,
   onToggleSetting,
 }) => {
   const [installing, setInstalling] = useState<string | null>(null);
@@ -39,6 +43,8 @@ export const ExtensionPanel: React.FC<ExtensionPanelProps> = ({
   const [copiedPath, setCopiedPath] = useState(false);
   const [registering, setRegistering] = useState(false);
   const [installingYtdlp, setInstallingYtdlp] = useState(false);
+  const [installingDeno, setInstallingDeno] = useState(false);
+  const [installingFfmpeg, setInstallingFfmpeg] = useState(false);
   const [customExtId, setCustomExtId] = useState("");
 
   const browsers: {
@@ -113,6 +119,24 @@ export const ExtensionPanel: React.FC<ExtensionPanelProps> = ({
       await onInstallYtdlp();
     } finally {
       setInstallingYtdlp(false);
+    }
+  };
+
+  const handleInstallDeno = async () => {
+    setInstallingDeno(true);
+    try {
+      await onInstallDeno();
+    } finally {
+      setInstallingDeno(false);
+    }
+  };
+
+  const handleInstallFfmpeg = async () => {
+    setInstallingFfmpeg(true);
+    try {
+      await onInstallFfmpeg();
+    } finally {
+      setInstallingFfmpeg(false);
     }
   };
 
@@ -230,8 +254,8 @@ export const ExtensionPanel: React.FC<ExtensionPanelProps> = ({
 
         <div className="my-4 border-t border-[#1e273a]" />
 
-        {/* 音视频引擎（yt-dlp / FFmpeg）状态卡 */}
-        <div className="rounded-xl bg-[#151c2a] border border-[#232f45] p-3 mb-4 space-y-2">
+        {/* 音视频引擎（yt-dlp / JS 运行时 / FFmpeg）状态卡 */}
+        <div className="rounded-xl bg-[#151c2a] border border-[#232f45] p-3 mb-4 space-y-2.5">
           <div className="flex items-center justify-between">
             <span className="inline-flex items-center gap-1.5 text-[12.5px] font-semibold text-[#e6edf3]">
               <Film className="w-3.5 h-3.5 text-sky-400" />
@@ -249,12 +273,50 @@ export const ExtensionPanel: React.FC<ExtensionPanelProps> = ({
                 : "未安装"}
             </span>
           </div>
-          <div className="text-[11px] text-[#7c8ba4] leading-relaxed">
-            支持 YouTube / X / 哔哩哔哩 / 抖音等音视频解析下载
-            {mediaToolchain.ffmpegFound
-              ? " · FFmpeg 混流已就绪"
-              : " · 未检测到 FFmpeg（将优先单文件流）"}
+
+          {/* 依赖状态明细：YouTube EJS JS 运行时 & FFmpeg 混流器 */}
+          <div className="space-y-1.5 text-[11px]">
+            <div className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-[#101624] border border-[#1e2940]">
+              <span className="text-[#9fb0cc] truncate" title="YouTube 新版解签名必需 (Deno / Node)">
+                JS 运行时 (YouTube)
+              </span>
+              {mediaToolchain.jsRuntimeFound ? (
+                <span className="text-emerald-400 font-medium shrink-0">
+                  {mediaToolchain.jsRuntimeKind?.toUpperCase() || "就绪"}
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  disabled={installingDeno}
+                  onClick={handleInstallDeno}
+                  className="px-1.5 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/35 inline-flex items-center gap-1 cursor-pointer shrink-0"
+                >
+                  {installingDeno && <Loader2 className="w-2.5 h-2.5 animate-spin" />}
+                  {installingDeno ? "安装中..." : "安装 Deno"}
+                </button>
+              )}
+            </div>
+
+            <div className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-[#101624] border border-[#1e2940]">
+              <span className="text-[#9fb0cc] truncate" title="B站 / YouTube 1080P+ DASH 音视频混流必需">
+                FFmpeg 混流 (HD/4K)
+              </span>
+              {mediaToolchain.ffmpegFound ? (
+                <span className="text-emerald-400 font-medium shrink-0">已就绪</span>
+              ) : (
+                <button
+                  type="button"
+                  disabled={installingFfmpeg}
+                  onClick={handleInstallFfmpeg}
+                  className="px-1.5 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/35 inline-flex items-center gap-1 cursor-pointer shrink-0"
+                >
+                  {installingFfmpeg && <Loader2 className="w-2.5 h-2.5 animate-spin" />}
+                  {installingFfmpeg ? "安装中..." : "安装 FFmpeg"}
+                </button>
+              )}
+            </div>
           </div>
+
           <button
             type="button"
             disabled={installingYtdlp}

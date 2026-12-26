@@ -216,6 +216,8 @@ pub fn run() {
             commands::add_torrent_base64,
             commands::get_media_toolchain_status,
             commands::install_ytdlp,
+            commands::install_deno,
+            commands::install_ffmpeg,
             commands::probe_media_url,
             commands::add_media_task,
             commands::confirm_media_format,

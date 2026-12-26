@@ -1156,6 +1156,51 @@ export const SettingsModal: React.FC<{
               className="w-full px-3 py-2 rounded-lg bg-[#0f141f] border border-[#27344d] text-[#e6edf3]"
             />
           </div>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-[#9fb0cc] mb-1">
+                在线视频代理（YouTube/X 等，留空跟随系统）
+              </label>
+              <input
+                type="text"
+                value={form.mediaProxyUrl || ""}
+                onChange={(e) =>
+                  setForm({ ...form, mediaProxyUrl: e.target.value })
+                }
+                placeholder="http://127.0.0.1:7890 或 socks5://..."
+                className="w-full px-3 py-2 rounded-lg bg-[#0f141f] border border-[#27344d] text-[#e6edf3] font-mono text-[12px]"
+              />
+            </div>
+            <div>
+              <label className="block text-[#9fb0cc] mb-1">
+                无 Cookie 时自动读取浏览器登录态
+              </label>
+              <select
+                value={form.mediaCookiesBrowser || ""}
+                onChange={(e) =>
+                  setForm({ ...form, mediaCookiesBrowser: e.target.value })
+                }
+                className="w-full px-3 py-2 rounded-lg bg-[#0f141f] border border-[#27344d] text-[#e6edf3]"
+              >
+                <option value="">不自动读取（优先使用扩展推送 Cookie）</option>
+                <option value="chrome">Chrome</option>
+                <option value="edge">Edge</option>
+                <option value="brave">Brave</option>
+                <option value="firefox">Firefox</option>
+              </select>
+            </div>
+          </div>
+          <label className="flex items-center gap-2 text-[#c5d0e3] cursor-pointer">
+            <input
+              type="checkbox"
+              checked={form.mediaDirectCnSites ?? true}
+              onChange={(e) =>
+                setForm({ ...form, mediaDirectCnSites: e.target.checked })
+              }
+              className="accent-sky-500"
+            />
+            <span>国内站点（B站 / 抖音 / 小红书）自动直连（绕过海外代理，避免 HTTP 412 风控）</span>
+          </label>
         </div>
 
         <div className="grid grid-cols-2 gap-3 pt-1">

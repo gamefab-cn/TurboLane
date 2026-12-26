@@ -1,11 +1,13 @@
 import React, { useMemo, useState } from "react";
 import {
+  AlertTriangle,
   Check,
   Copy,
   FileDown,
   FolderOpen,
   HardDrive,
   Radio,
+  RefreshCw,
   ShieldCheck,
 } from "lucide-react";
 import type {
@@ -29,6 +31,7 @@ interface TaskDetailPanelProps {
   telemetry: GlobalTelemetry;
   settings: AppSettings;
   onOpenTaskFolder: (task: DownloadTask) => void;
+  onRetryTask?: (task: DownloadTask) => void;
   onConfirmBtFiles: (
     taskId: string,
     selectedIndices: number[],
@@ -61,6 +64,7 @@ export const TaskDetailPanel: React.FC<TaskDetailPanelProps> = ({
   telemetry,
   settings,
   onOpenTaskFolder,
+  onRetryTask,
   onConfirmBtFiles,
 }) => {
   const [activeTab, setActiveTab] = useState<DetailTab>("chunks");
@@ -165,6 +169,28 @@ export const TaskDetailPanel: React.FC<TaskDetailPanelProps> = ({
           </button>
         </div>
       </div>
+
+      {/* 错误诊断条（任务出错时直接在顶部醒目展示原因与一键重试，无需切换 Tab） */}
+      {(task.status === "error" || task.errorMessage) && (
+        <div className="mb-2.5 px-3 py-2 rounded-lg bg-rose-500/12 border border-rose-500/35 flex items-start justify-between gap-3 text-[12px]">
+          <div className="flex items-start gap-2 min-w-0 text-rose-200 leading-relaxed">
+            <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+            <span className="break-all select-text">
+              {task.errorMessage || "任务下载失败，请检查网络、代理或工具链配置后重试"}
+            </span>
+          </div>
+          {onRetryTask && (
+            <button
+              type="button"
+              onClick={() => onRetryTask(task)}
+              className="px-2.5 py-1 rounded-md bg-rose-500/20 hover:bg-rose-500/35 border border-rose-400/40 text-rose-100 text-[11.5px] font-medium inline-flex items-center gap-1 shrink-0 cursor-pointer"
+            >
+              <RefreshCw className="w-3 h-3" />
+              立即重试
+            </button>
+          )}
+        </div>
+      )}
 
       {/* 标签页切换 */}
       <div className="flex items-center gap-6 border-b border-[#202a3d] mb-3 px-0.5 select-none">

@@ -98,6 +98,20 @@ pub async fn install_ytdlp(
 }
 
 #[tauri::command]
+pub async fn install_deno(
+    state: State<'_, Arc<AppState>>,
+) -> Result<MediaToolchainStatus, String> {
+    state.install_deno().await
+}
+
+#[tauri::command]
+pub async fn install_ffmpeg(
+    state: State<'_, Arc<AppState>>,
+) -> Result<MediaToolchainStatus, String> {
+    state.install_ffmpeg().await
+}
+
+#[tauri::command]
 pub async fn probe_media_url(
     state: State<'_, Arc<AppState>>,
     url: String,

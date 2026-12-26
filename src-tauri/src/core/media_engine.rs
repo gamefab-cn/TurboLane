@@ -139,9 +139,84 @@ pub fn default_site_referer(site: &str) -> Option<&'static str> {
         "bilibili" => Some("https://www.bilibili.com/"),
         "douyin" => Some("https://www.douyin.com/"),
         "x" => Some("https://x.com/"),
-        "youtube" => Some("https://www.youtube.com/"),
         "xiaohongshu" => Some("https://www.xiaohongshu.com/"),
         _ => None,
+    }
+}
+
+/// 判断是否属于国内直连站点（避免全局海外代理触发 B站 HTTP 412 等风控）
+pub fn is_cn_direct_site(site: &str) -> bool {
+    matches!(
+        site,
+        "bilibili" | "douyin" | "xiaohongshu" | "kuaishou" | "weibo" | "acfun"
+    )
+}
+
+/// 构造安全的 yt-dlp `-o` 输出模板（转义 `%`、裁剪超长标题、清理 Windows 末尾点/空格）
+pub fn build_output_template(task_name: &str) -> String {
+    let trimmed = task_name.trim();
+    if trimmed.is_empty() || trimmed == "在线音视频任务" || trimmed.starts_with("http") {
+        return "%(title).100B [%(id)s].%(ext)s".to_string();
+    }
+    let base = sanitize_filename(trimmed);
+    let stripped = strip_known_media_ext(&base).trim_end_matches(['.', ' ']);
+    if stripped.is_empty() {
+        return "%(title).100B [%(id)s].%(ext)s".to_string();
+    }
+    let truncated: String = stripped.chars().take(100).collect();
+    let safe_base = truncated.trim_end_matches(['.', ' ']).replace('%', "%%");
+    if safe_base.is_empty() {
+        "%(title).100B [%(id)s].%(ext)s".to_string()
+    } else {
+        format!("{safe_base}.%(ext)s")
+    }
+}
+
+/// 将 yt-dlp 原始报错转换为带排查建议的中文诊断信息
+pub fn diagnose_ytdlp_error(
+    site: &str,
+    raw_err: &str,
+    has_ffmpeg: bool,
+    has_js_runtime: bool,
+) -> String {
+    let lower = raw_err.to_ascii_lowercase();
+    let mut hints: Vec<&str> = Vec::new();
+
+    if lower.contains("sign in to confirm") || lower.contains("not a bot") {
+        hints.push("触发人机验证：请通过浏览器扩展推送（自动带登录 Cookie），或在设置中配置「自动读取浏览器 Cookie」/切换代理节点");
+    }
+    if lower.contains("javascript runtime")
+        || lower.contains("n challenge")
+        || lower.contains("nsig")
+        || lower.contains("sabr")
+        || (site == "youtube" && !has_js_runtime && (lower.contains("403") || lower.contains("format")))
+    {
+        if !has_js_runtime {
+            hints.push("缺少外部 JS 运行时：请在右侧「音视频引擎」卡片点击「一键安装 Deno」");
+        } else {
+            hints.push("YouTube 签名策略已更新：建议点击「更新内置 yt-dlp」并重试");
+        }
+    }
+    if lower.contains("412") || (site == "bilibili" && lower.contains("precondition failed")) {
+        hints.push("B站风控拦截 (HTTP 412)：请确保开启「国内站点自动直连」并使用浏览器扩展推送或登录态 Cookie");
+    }
+    if (lower.contains("requested format is not available") || lower.contains("ffmpeg"))
+        && !has_ffmpeg
+    {
+        hints.push("缺少 FFmpeg 混流器：请在右侧「音视频引擎」卡片点击「一键安装 FFmpeg」以支持 1080P/4K DASH 音视频合并");
+    }
+    if lower.contains("timed out")
+        || lower.contains("unable to download webpage")
+        || lower.contains("connection refused")
+        || lower.contains("proxyerror")
+    {
+        hints.push("网络连接失败：请检查系统代理或在「设置 → 在线视频代理」填写正确的本地代理地址");
+    }
+
+    if hints.is_empty() {
+        raw_err.to_string()
+    } else {
+        format!("{raw_err} | 建议：{}", hints.join("；"))
     }
 }
 
@@ -585,7 +660,17 @@ pub fn parse_ytdlp_probe_json(
     })
 }
 
-/// 在线音视频下载引擎（基于 yt-dlp + FFmpeg 自动混流，支持断点续传、限速与实时进度）
+/// 在线音视频网络与工具链运行时配置
+#[derive(Debug, Clone, Default)]
+pub struct MediaNetworkOptions {
+    pub custom_ytdlp: String,
+    pub custom_ffmpeg: String,
+    pub proxy_url: String,
+    pub direct_cn_sites: bool,
+    pub cookies_browser: String,
+}
+
+/// 在线音视频下载引擎（基于 yt-dlp + FFmpeg + JS 运行时，支持断点续传、智能回退重试、限速与实时进度）
 pub struct MediaEngine {
     data_dir: PathBuf,
     db: Database,
@@ -630,28 +715,57 @@ impl MediaEngine {
             }
         }
 
+        let mut extra_dirs: Vec<PathBuf> = Vec::new();
         #[cfg(unix)]
         {
-            let mut extra_dirs = vec![
-                PathBuf::from("/opt/homebrew/bin"),
-                PathBuf::from("/usr/local/bin"),
-                PathBuf::from("/usr/bin"),
-            ];
+            extra_dirs.push(PathBuf::from("/opt/homebrew/bin"));
+            extra_dirs.push(PathBuf::from("/usr/local/bin"));
+            extra_dirs.push(PathBuf::from("/usr/bin"));
             if let Some(home) = dirs::home_dir() {
                 extra_dirs.push(home.join(".local/bin"));
+                extra_dirs.push(home.join(".deno/bin"));
+                extra_dirs.push(home.join(".nvm/current/bin"));
             }
-            for dir in extra_dirs {
-                let cand = dir.join(&exe_name);
-                if cand.is_file() {
-                    return Some(cand);
-                }
+        }
+        #[cfg(windows)]
+        {
+            if let Some(home) = dirs::home_dir() {
+                extra_dirs.push(home.join(".deno").join("bin"));
+                extra_dirs.push(home.join("scoop").join("shims"));
+            }
+            if let Ok(pf) = std::env::var("ProgramFiles") {
+                extra_dirs.push(PathBuf::from(pf).join("nodejs"));
+            }
+            if let Ok(la) = std::env::var("LOCALAPPDATA") {
+                extra_dirs.push(PathBuf::from(la).join("Microsoft").join("WinGet").join("Links"));
+            }
+        }
+
+        for dir in extra_dirs {
+            let cand = dir.join(&exe_name);
+            if cand.is_file() {
+                return Some(cand);
             }
         }
 
         None
     }
 
-    /// 检测 yt-dlp 与 FFmpeg 工具链状态与版本
+    /// 自动探测可用于 yt-dlp YouTube EJS 求解的外部 JS 运行时（优先级：deno -> node -> quickjs）
+    pub fn find_js_runtime(&self) -> Option<(&'static str, PathBuf)> {
+        if let Some(p) = self.find_binary("deno", "") {
+            return Some(("deno", p));
+        }
+        if let Some(p) = self.find_binary("node", "") {
+            return Some(("node", p));
+        }
+        if let Some(p) = self.find_binary("qjs", "") {
+            return Some(("quickjs", p));
+        }
+        None
+    }
+
+    /// 检测 yt-dlp / FFmpeg / JS 运行时工具链状态与版本
     pub async fn detect_toolchain(
         &self,
         custom_ytdlp: &str,
@@ -659,6 +773,7 @@ impl MediaEngine {
     ) -> MediaToolchainStatus {
         let ytdlp_bin = self.find_binary("yt-dlp", custom_ytdlp);
         let ffmpeg_bin = self.find_binary("ffmpeg", custom_ffmpeg);
+        let js_rt = self.find_js_runtime();
 
         let ytdlp_version = match &ytdlp_bin {
             Some(p) => Self::query_version(p, &["--version"]).await,
@@ -670,6 +785,21 @@ impl MediaEngine {
                 .map(|line| line.split_whitespace().take(3).collect::<Vec<_>>().join(" ")),
             None => None,
         };
+        let (js_runtime_found, js_runtime_kind, js_runtime_path, js_runtime_version) = match js_rt {
+            Some((kind, path)) => {
+                let ver_flag = if kind == "quickjs" { "--version" } else { "--version" };
+                let ver = Self::query_version(&path, &[ver_flag])
+                    .await
+                    .map(|line| line.split_whitespace().take(2).collect::<Vec<_>>().join(" "));
+                (
+                    true,
+                    Some(kind.to_string()),
+                    Some(path.to_string_lossy().to_string()),
+                    ver,
+                )
+            }
+            None => (false, None, None, None),
+        };
 
         MediaToolchainStatus {
             ytdlp_found: ytdlp_bin.is_some(),
@@ -678,6 +808,10 @@ impl MediaEngine {
             ffmpeg_found: ffmpeg_bin.is_some(),
             ffmpeg_path: ffmpeg_bin.map(|p| p.to_string_lossy().to_string()),
             ffmpeg_version,
+            js_runtime_found,
+            js_runtime_kind,
+            js_runtime_path,
+            js_runtime_version,
         }
     }
 
@@ -701,11 +835,24 @@ impl MediaEngine {
             .filter(|s| !s.is_empty())
     }
 
+    fn build_installer_client(proxy_url: &str) -> Result<reqwest::Client, String> {
+        let mut builder = reqwest::Client::builder()
+            .user_agent(format!("TurboLane/{}", env!("CARGO_PKG_VERSION")))
+            .timeout(std::time::Duration::from_secs(300));
+        let clean_proxy = proxy_url.trim();
+        if !clean_proxy.is_empty() {
+            let proxy = reqwest::Proxy::all(clean_proxy)
+                .map_err(|e| format!("在线视频代理地址格式无效 ({clean_proxy}): {e}"))?;
+            builder = builder.proxy(proxy);
+        }
+        builder
+            .build()
+            .map_err(|e| format!("初始化下载客户端失败: {e}"))
+    }
+
     /// 从 yt-dlp 官方 GitHub Releases 一键下载并安装独立可执行文件到 AppData/bin
-    pub async fn install_ytdlp(&self) -> Result<MediaToolchainStatus, String> {
-        let asset_name = if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
-            "yt-dlp.exe"
-        } else if cfg!(target_os = "windows") {
+    pub async fn install_ytdlp(&self, proxy_url: &str) -> Result<MediaToolchainStatus, String> {
+        let asset_name = if cfg!(target_os = "windows") {
             "yt-dlp.exe"
         } else if cfg!(target_os = "macos") {
             "yt-dlp_macos"
@@ -731,17 +878,12 @@ impl MediaEngine {
         let target_path = bin_dir.join(target_name);
         let tmp_path = bin_dir.join(format!("{target_name}.downloading"));
 
-        let client = reqwest::Client::builder()
-            .user_agent(format!("TurboLane/{}", env!("CARGO_PKG_VERSION")))
-            .timeout(std::time::Duration::from_secs(180))
-            .build()
-            .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
-
+        let client = Self::build_installer_client(proxy_url)?;
         let resp = client
             .get(&download_url)
             .send()
             .await
-            .map_err(|e| format!("下载 yt-dlp 失败（请检查网络/代理）: {e}"))?;
+            .map_err(|e| format!("下载 yt-dlp 失败（请检查网络或代理设置）: {e}"))?;
 
         if !resp.status().is_success() {
             return Err(format!("下载 yt-dlp 失败: HTTP {}", resp.status()));
@@ -779,75 +921,299 @@ impl MediaEngine {
         Ok(status)
     }
 
+    /// 从 Deno 官方 GitHub Releases 一键下载并解压 Deno（供 yt-dlp 求解 YouTube EJS 挑战）
+    pub async fn install_deno(&self, proxy_url: &str) -> Result<MediaToolchainStatus, String> {
+        let asset_name = if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
+            "deno-aarch64-pc-windows-msvc.zip"
+        } else if cfg!(target_os = "windows") {
+            "deno-x86_64-pc-windows-msvc.zip"
+        } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            "deno-aarch64-apple-darwin.zip"
+        } else if cfg!(target_os = "macos") {
+            "deno-x86_64-apple-darwin.zip"
+        } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+            "deno-aarch64-unknown-linux-gnu.zip"
+        } else {
+            "deno-x86_64-unknown-linux-gnu.zip"
+        };
+
+        let download_url =
+            format!("https://github.com/denoland/deno/releases/latest/download/{asset_name}");
+        let bin_dir = self.managed_bin_dir();
+        tokio::fs::create_dir_all(&bin_dir)
+            .await
+            .map_err(|e| format!("创建工具目录失败: {e}"))?;
+
+        let client = Self::build_installer_client(proxy_url)?;
+        let resp = client
+            .get(&download_url)
+            .send()
+            .await
+            .map_err(|e| format!("下载 Deno 失败（请检查网络或代理设置）: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("下载 Deno 失败: HTTP {}", resp.status()));
+        }
+        let zip_bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| format!("读取 Deno 压缩包失败: {e}"))?;
+        if zip_bytes.len() < 1_000_000 {
+            return Err("下载的 Deno 压缩包异常偏小，请稍后重试".to_string());
+        }
+
+        let target_name = if cfg!(windows) { "deno.exe" } else { "deno" };
+        let dest_dir = bin_dir.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            extract_binaries_from_zip(&zip_bytes, &dest_dir, &[target_name])
+        })
+        .await
+        .map_err(|e| format!("解压 Deno 任务异常: {e}"))??;
+
+        let status = self.detect_toolchain("", "").await;
+        if !status.js_runtime_found {
+            return Err("Deno 已解压但未能正常运行，请检查系统执行权限".to_string());
+        }
+        Ok(status)
+    }
+
+    /// 一键下载并安装静态版 FFmpeg（用于 YouTube / B站 1080P/4K DASH 音视频混流）
+    pub async fn install_ffmpeg(&self, proxy_url: &str) -> Result<MediaToolchainStatus, String> {
+        let bin_dir = self.managed_bin_dir();
+        tokio::fs::create_dir_all(&bin_dir)
+            .await
+            .map_err(|e| format!("创建工具目录失败: {e}"))?;
+
+        let client = Self::build_installer_client(proxy_url)?;
+
+        if cfg!(target_os = "windows") {
+            let url = "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip";
+            let resp = client
+                .get(url)
+                .send()
+                .await
+                .map_err(|e| format!("下载 FFmpeg 失败（请检查网络或代理设置）: {e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!("下载 FFmpeg 失败: HTTP {}", resp.status()));
+            }
+            let bytes = resp
+                .bytes()
+                .await
+                .map_err(|e| format!("读取 FFmpeg 压缩包失败: {e}"))?;
+            let dest_dir = bin_dir.clone();
+            tokio::task::spawn_blocking(move || -> Result<(), String> {
+                extract_binaries_from_zip(&bytes, &dest_dir, &["ffmpeg.exe", "ffprobe.exe"])
+            })
+            .await
+            .map_err(|e| format!("解压 FFmpeg 失败: {e}"))??;
+        } else if cfg!(target_os = "macos") {
+            let asset = if cfg!(target_arch = "aarch64") {
+                "ffmpeg-darwin-arm64"
+            } else {
+                "ffmpeg-darwin-x64"
+            };
+            let url = format!(
+                "https://github.com/eugeneware/ffmpeg-static/releases/latest/download/{asset}"
+            );
+            let resp = client
+                .get(&url)
+                .send()
+                .await
+                .map_err(|e| format!("下载 macOS FFmpeg 失败: {e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!("下载 macOS FFmpeg 失败: HTTP {}", resp.status()));
+            }
+            let bytes = resp
+                .bytes()
+                .await
+                .map_err(|e| format!("读取 FFmpeg 数据失败: {e}"))?;
+            if bytes.len() < 1_000_000 {
+                return Err("下载的 FFmpeg 二进制异常偏小，请稍后重试".to_string());
+            }
+            let tmp_path = bin_dir.join("ffmpeg.downloading");
+            let target_path = bin_dir.join("ffmpeg");
+            tokio::fs::write(&tmp_path, &bytes)
+                .await
+                .map_err(|e| format!("写入 FFmpeg 失败: {e}"))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                tokio::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755))
+                    .await
+                    .map_err(|e| format!("设置 FFmpeg 执行权限失败: {e}"))?;
+            }
+            tokio::fs::rename(&tmp_path, &target_path)
+                .await
+                .map_err(|e| format!("替换 FFmpeg 失败: {e}"))?;
+        } else {
+            let asset = if cfg!(target_arch = "aarch64") {
+                "ffmpeg-master-latest-linuxarm64-gpl.tar.xz"
+            } else {
+                "ffmpeg-master-latest-linux64-gpl.tar.xz"
+            };
+            let url =
+                format!("https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/{asset}");
+            let resp = client
+                .get(&url)
+                .send()
+                .await
+                .map_err(|e| format!("下载 Linux FFmpeg 失败: {e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!("下载 Linux FFmpeg 失败: HTTP {}", resp.status()));
+            }
+            let bytes = resp
+                .bytes()
+                .await
+                .map_err(|e| format!("读取 FFmpeg 压缩包失败: {e}"))?;
+            let archive_path = bin_dir.join("ffmpeg.tar.xz");
+            tokio::fs::write(&archive_path, &bytes)
+                .await
+                .map_err(|e| format!("写入 FFmpeg 压缩包失败: {e}"))?;
+
+            let out = Command::new("tar")
+                .args([
+                    "-xJf",
+                    &archive_path.to_string_lossy(),
+                    "-C",
+                    &bin_dir.to_string_lossy(),
+                    "--wildcards",
+                    "--strip-components=2",
+                    "*/bin/ffmpeg",
+                    "*/bin/ffprobe",
+                ])
+                .output()
+                .await
+                .map_err(|e| format!("调用 tar 解压 FFmpeg 失败: {e}"))?;
+            let _ = tokio::fs::remove_file(&archive_path).await;
+            if !out.status.success() {
+                return Err(format!(
+                    "解压 FFmpeg 失败: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+        }
+
+        let status = self.detect_toolchain("", "").await;
+        if !status.ffmpeg_found {
+            return Err("FFmpeg 已安装但未能正常检测，请检查系统执行权限".to_string());
+        }
+        Ok(status)
+    }
+
     /// 探测在线视频/音频元数据与可用清晰度列表（参考 yt-dlp -J）
     pub async fn probe_media(
         &self,
         url: &str,
         headers: &HashMap<String, String>,
         cookies_txt: Option<&str>,
-        custom_ytdlp: &str,
+        net_opts: &MediaNetworkOptions,
     ) -> Result<MediaProbeResult, String> {
         let parsed = url::Url::parse(url.trim()).map_err(|e| format!("URL 格式非法: {e}"))?;
         if !matches!(parsed.scheme(), "http" | "https") {
             return Err("仅支持 http:// 或 https:// 在线音视频链接".to_string());
         }
 
-        let Some(ytdlp_bin) = self.find_binary("yt-dlp", custom_ytdlp) else {
+        let Some(ytdlp_bin) = self.find_binary("yt-dlp", &net_opts.custom_ytdlp) else {
             return Err(
-                "未检测到 yt-dlp，请在右侧「浏览器扩展」或设置面板中点击「一键安装 yt-dlp」"
+                "未检测到 yt-dlp，请在右侧「音视频引擎」卡片中点击「一键安装 yt-dlp」"
                     .to_string(),
             );
         };
 
         let site = detect_media_site(url);
+        let has_ffmpeg = self.find_binary("ffmpeg", &net_opts.custom_ffmpeg).is_some();
+        let js_runtime = self.find_js_runtime();
         let cookie_content = Self::resolve_cookie_content(url, headers, cookies_txt);
         let cookie_guard = match cookie_content {
             Some(ref c) => Some(TempCookieFile::create(c)?),
             None => None,
         };
 
-        let mut cmd = Command::new(&ytdlp_bin);
-        cmd.args([
-            "--dump-single-json",
-            "--no-playlist",
-            "--no-warnings",
-            "--skip-download",
-            "--encoding",
-            "utf-8",
-        ]);
-        Self::apply_common_network_args(&mut cmd, &site, headers, cookie_guard.as_ref());
-        cmd.arg("--").arg(url.trim());
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-        #[cfg(windows)]
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        let run_probe = |extra_args: &[&str], force_direct: bool| {
+            let mut cmd = Command::new(&ytdlp_bin);
+            cmd.args([
+                "--dump-single-json",
+                "--no-playlist",
+                "--skip-download",
+                "--encoding",
+                "utf-8",
+            ]);
+            self.apply_common_network_args(
+                &mut cmd,
+                &site,
+                headers,
+                cookie_guard.as_ref(),
+                net_opts,
+                js_runtime.as_ref(),
+                force_direct,
+            );
+            cmd.args(extra_args);
+            cmd.arg("--").arg(url.trim());
+            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+            #[cfg(windows)]
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            cmd
+        };
 
-        let output = tokio::time::timeout(std::time::Duration::from_secs(45), cmd.output())
-            .await
-            .map_err(|_| "解析视频元数据超时（45 秒），请检查网络或代理设置".to_string())?
-            .map_err(|e| format!("启动 yt-dlp 失败: {e}"))?;
+        let mut output = tokio::time::timeout(
+            std::time::Duration::from_secs(45),
+            run_probe(&[], false).output(),
+        )
+        .await
+        .map_err(|_| "解析视频元数据超时（45 秒），请检查网络或在线视频代理设置".to_string())?
+        .map_err(|e| format!("启动 yt-dlp 失败: {e}"))?;
 
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            let concise = stderr
-                .lines()
-                .rev()
-                .find(|l| !l.trim().is_empty())
-                .unwrap_or("yt-dlp 解析失败");
-            return Err(format!("音视频解析失败: {concise}"));
+            let first_err = extract_ytdlp_error_from_stderr(&String::from_utf8_lossy(&output.stderr));
+            // 针对 YouTube / B站 自动做一次智能客户端/直连回退探测
+            let retry_plan: Option<(Vec<&str>, bool)> = if site == "youtube"
+                && should_retry_youtube_fallback(&first_err)
+            {
+                Some((
+                    vec![
+                        "--no-cache-dir",
+                        "--extractor-args",
+                        "youtube:player_client=tv,android_vr,web_safari,web",
+                    ],
+                    false,
+                ))
+            } else if site == "bilibili" && should_retry_bilibili_direct(&first_err) {
+                Some((vec!["--sleep-requests", "1"], true))
+            } else {
+                None
+            };
+
+            if let Some((extra, force_direct)) = retry_plan {
+                if let Ok(Ok(retry_out)) = tokio::time::timeout(
+                    std::time::Duration::from_secs(45),
+                    run_probe(&extra, force_direct).output(),
+                )
+                .await
+                {
+                    if retry_out.status.success() {
+                        output = retry_out;
+                    }
+                }
+            }
+        }
+
+        if !output.status.success() {
+            let concise = extract_ytdlp_error_from_stderr(&String::from_utf8_lossy(&output.stderr));
+            let diagnosed = diagnose_ytdlp_error(&site, &concise, has_ffmpeg, js_runtime.is_some());
+            return Err(format!("音视频解析失败: {diagnosed}"));
         }
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         parse_ytdlp_probe_json(url.trim(), &stdout)
     }
 
-    /// 执行在线音视频下载任务（支持进度解析、限速、取消/暂停与 `.part` 续传）
+    /// 执行在线音视频下载任务（支持进度解析、限速、取消/暂停、自动回退重试与 `.part` 续传）
+    #[allow(clippy::too_many_arguments)]
     pub async fn run_task(
         &self,
         task_id: String,
         tasks: Arc<Mutex<HashMap<String, DownloadTask>>>,
         cookies_txt: Option<String>,
-        custom_ytdlp: String,
-        custom_ffmpeg: String,
+        net_opts: MediaNetworkOptions,
         max_download_speed_kbps: u64,
         cancel: CancellationToken,
     ) {
@@ -859,16 +1225,17 @@ impl MediaEngine {
             }
         };
 
-        let Some(ytdlp_bin) = self.find_binary("yt-dlp", &custom_ytdlp) else {
+        let Some(ytdlp_bin) = self.find_binary("yt-dlp", &net_opts.custom_ytdlp) else {
             self.mark_error(
                 &task_id,
                 &tasks,
-                "未找到 yt-dlp，请先在面板中点击「一键安装 yt-dlp」".to_string(),
+                "未找到 yt-dlp，请先在右侧「音视频引擎」卡片点击「一键安装 yt-dlp」".to_string(),
             );
             return;
         };
-        let ffmpeg_bin = self.find_binary("ffmpeg", &custom_ffmpeg);
+        let ffmpeg_bin = self.find_binary("ffmpeg", &net_opts.custom_ffmpeg);
         let has_ffmpeg = ffmpeg_bin.is_some();
+        let js_runtime = self.find_js_runtime();
 
         let format_args = match build_ytdlp_format_args(
             task_snapshot.media_format.as_deref(),
@@ -892,8 +1259,11 @@ impl MediaEngine {
             .media_site
             .clone()
             .unwrap_or_else(|| detect_media_site(&task_snapshot.url));
-        let cookie_content =
-            Self::resolve_cookie_content(&task_snapshot.url, &task_snapshot.headers, cookies_txt.as_deref());
+        let cookie_content = Self::resolve_cookie_content(
+            &task_snapshot.url,
+            &task_snapshot.headers,
+            cookies_txt.as_deref(),
+        );
         let cookie_guard = match cookie_content {
             Some(ref c) => match TempCookieFile::create(c) {
                 Ok(g) => Some(g),
@@ -917,25 +1287,124 @@ impl MediaEngine {
             }
         }
 
-        // 构建安全的输出文件名模板（防路径穿越）
-        let output_template = if !task_snapshot.name.trim().is_empty()
-            && task_snapshot.name != "在线音视频任务"
-            && !task_snapshot.name.starts_with("http")
-        {
-            let base = sanitize_filename(&task_snapshot.name);
-            // 去掉可能的常见媒体后缀，让 yt-dlp 按实际容器写入正确后缀
-            let stripped = strip_known_media_ext(&base);
-            format!("{stripped}.%(ext)s")
-        } else {
-            "%(title).120B [%(id)s].%(ext)s".to_string()
+        let output_template = build_output_template(&task_snapshot.name);
+
+        // 首次执行（标准最优参数）
+        let first_attempt = self
+            .execute_ytdlp_attempt(
+                &ytdlp_bin,
+                ffmpeg_bin.as_deref(),
+                &task_id,
+                &task_snapshot,
+                &site,
+                &output_template,
+                &format_args,
+                cookie_guard.as_ref(),
+                &net_opts,
+                js_runtime.as_ref(),
+                max_download_speed_kbps,
+                &[],
+                false,
+                &tasks,
+                &cancel,
+            )
+            .await;
+
+        let final_outcome = match first_attempt {
+            AttemptOutcome::Cancelled | AttemptOutcome::Completed => first_attempt,
+            AttemptOutcome::Failed(ref err_msg) => {
+                // 针对 YouTube（客户端切换/清缓存）与 B站（强制直连防 412）自动进行一次回退重试
+                let fallback: Option<(Vec<&str>, bool)> =
+                    if site == "youtube" && should_retry_youtube_fallback(err_msg) {
+                        Some((
+                            vec![
+                                "--no-cache-dir",
+                                "--extractor-args",
+                                "youtube:player_client=tv,android_vr,web_safari,web",
+                            ],
+                            false,
+                        ))
+                    } else if site == "bilibili" && should_retry_bilibili_direct(err_msg) {
+                        Some((vec!["--sleep-requests", "1"], true))
+                    } else {
+                        None
+                    };
+
+                if let Some((extra_args, force_direct)) = fallback {
+                    if cancel.is_cancelled() {
+                        AttemptOutcome::Cancelled
+                    } else {
+                        self.execute_ytdlp_attempt(
+                            &ytdlp_bin,
+                            ffmpeg_bin.as_deref(),
+                            &task_id,
+                            &task_snapshot,
+                            &site,
+                            &output_template,
+                            &format_args,
+                            cookie_guard.as_ref(),
+                            &net_opts,
+                            js_runtime.as_ref(),
+                            max_download_speed_kbps,
+                            &extra_args,
+                            force_direct,
+                            &tasks,
+                            &cancel,
+                        )
+                        .await
+                    }
+                } else {
+                    first_attempt
+                }
+            }
         };
 
-        let mut cmd = Command::new(&ytdlp_bin);
+        // 显式保持 cookie_guard 存活到所有尝试结束
+        drop(cookie_guard);
+
+        match final_outcome {
+            AttemptOutcome::Cancelled => {
+                let mut guard = tasks.lock().unwrap();
+                if let Some(t) = guard.get_mut(&task_id) {
+                    t.download_speed = 0;
+                    t.disk_write_speed = 0;
+                    t.active_threads = 0;
+                    t.eta_seconds = None;
+                }
+            }
+            AttemptOutcome::Completed => {}
+            AttemptOutcome::Failed(raw_err) => {
+                let diagnosed =
+                    diagnose_ytdlp_error(&site, &raw_err, has_ffmpeg, js_runtime.is_some());
+                self.mark_error(&task_id, &tasks, diagnosed);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_ytdlp_attempt(
+        &self,
+        ytdlp_bin: &Path,
+        ffmpeg_bin: Option<&Path>,
+        task_id: &str,
+        task_snapshot: &DownloadTask,
+        site: &str,
+        output_template: &str,
+        format_args: &[String],
+        cookie_guard: Option<&TempCookieFile>,
+        net_opts: &MediaNetworkOptions,
+        js_runtime: Option<&(&'static str, PathBuf)>,
+        max_download_speed_kbps: u64,
+        extra_args: &[&str],
+        force_direct: bool,
+        tasks: &Arc<Mutex<HashMap<String, DownloadTask>>>,
+        cancel: &CancellationToken,
+    ) -> AttemptOutcome {
+        let mut cmd = Command::new(ytdlp_bin);
         cmd.args([
             "--newline",
             "--continue",
             "--no-playlist",
-            "--no-warnings",
             "--encoding",
             "utf-8",
             "--progress-template",
@@ -947,14 +1416,14 @@ impl MediaEngine {
             "-P",
             &task_snapshot.save_dir,
             "-o",
-            &output_template,
+            output_template,
             "--concurrent-fragments",
             &task_snapshot.threads.clamp(1, 8).to_string(),
         ]);
 
-        cmd.args(&format_args);
+        cmd.args(format_args);
 
-        if let Some(ref ff) = ffmpeg_bin {
+        if let Some(ff) = ffmpeg_bin {
             if let Some(parent) = ff.parent() {
                 cmd.arg("--ffmpeg-location").arg(parent);
             }
@@ -965,7 +1434,16 @@ impl MediaEngine {
                 .arg(format!("{max_download_speed_kbps}K"));
         }
 
-        Self::apply_common_network_args(&mut cmd, &site, &task_snapshot.headers, cookie_guard.as_ref());
+        self.apply_common_network_args(
+            &mut cmd,
+            site,
+            &task_snapshot.headers,
+            cookie_guard,
+            net_opts,
+            js_runtime,
+            force_direct,
+        );
+        cmd.args(extra_args);
         cmd.arg("--").arg(task_snapshot.url.trim());
 
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -974,36 +1452,35 @@ impl MediaEngine {
 
         let mut child = match cmd.spawn() {
             Ok(c) => c,
-            Err(e) => {
-                self.mark_error(&task_id, &tasks, format!("启动 yt-dlp 下载进程失败: {e}"));
-                return;
-            }
+            Err(e) => return AttemptOutcome::Failed(format!("启动 yt-dlp 下载进程失败: {e}")),
         };
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
 
-        let last_stderr = Arc::new(Mutex::new(String::new()));
+        let stderr_lines = Arc::new(Mutex::new(Vec::<String>::new()));
         let final_path_holder = Arc::new(Mutex::new(None::<String>));
 
-        // 异步读取 stderr（保留最后一行错误用于诊断）
-        let stderr_buf = last_stderr.clone();
+        let stderr_buf = stderr_lines.clone();
         let stderr_handle = tokio::spawn(async move {
             if let Some(err) = stderr {
                 let mut lines = BufReader::new(err).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
                     let trimmed = line.trim();
                     if !trimmed.is_empty() {
-                        *stderr_buf.lock().unwrap() = trimmed.to_string();
+                        let mut list = stderr_buf.lock().unwrap();
+                        if list.len() >= 60 {
+                            list.remove(0);
+                        }
+                        list.push(trimmed.to_string());
                     }
                 }
             }
         });
 
-        // 异步读取 stdout（实时进度 + 最终文件路径）
         let tasks_for_out = tasks.clone();
         let db_for_out = self.db.clone();
-        let tid_for_out = task_id.clone();
+        let tid_for_out = task_id.to_string();
         let final_holder_out = final_path_holder.clone();
         let stdout_handle = tokio::spawn(async move {
             let mut last_persist = std::time::Instant::now();
@@ -1079,27 +1556,13 @@ impl MediaEngine {
         let _ = stdout_handle.await;
         let _ = stderr_handle.await;
 
-        // 显式保持 cookie_guard 存活到子进程完全退出
-        drop(cookie_guard);
-
         match wait_result {
-            Err(reason) if reason == "cancelled" => {
-                // 暂停或删除已由上层更新状态，这里仅清零实时速度
-                let mut guard = tasks.lock().unwrap();
-                if let Some(t) = guard.get_mut(&task_id) {
-                    t.download_speed = 0;
-                    t.disk_write_speed = 0;
-                    t.active_threads = 0;
-                    t.eta_seconds = None;
-                }
-            }
-            Err(e) => {
-                self.mark_error(&task_id, &tasks, e);
-            }
+            Err(reason) if reason == "cancelled" => AttemptOutcome::Cancelled,
+            Err(e) => AttemptOutcome::Failed(e),
             Ok(exit_status) if exit_status.success() => {
                 let final_path = final_path_holder.lock().unwrap().clone();
                 let mut guard = tasks.lock().unwrap();
-                if let Some(t) = guard.get_mut(&task_id) {
+                if let Some(t) = guard.get_mut(task_id) {
                     if let Some(fp) = final_path {
                         let p = PathBuf::from(&fp);
                         if let Ok(meta) = std::fs::metadata(&p) {
@@ -1123,15 +1586,17 @@ impl MediaEngine {
                     t.updated_at = chrono::Utc::now().timestamp();
                     let _ = self.db.upsert_task(t);
                 }
+                AttemptOutcome::Completed
             }
             Ok(exit_status) => {
-                let err_tail = last_stderr.lock().unwrap().clone();
-                let msg = if err_tail.is_empty() {
+                let joined = stderr_lines.lock().unwrap().join("\n");
+                let concise = extract_ytdlp_error_from_stderr(&joined);
+                let msg = if concise.is_empty() {
                     format!("yt-dlp 退出异常 (code: {:?})", exit_status.code())
                 } else {
-                    err_tail
+                    concise
                 };
-                self.mark_error(&task_id, &tasks, msg);
+                AttemptOutcome::Failed(msg)
             }
         }
     }
@@ -1152,33 +1617,68 @@ impl MediaEngine {
             .and_then(|(_, v)| raw_cookie_header_to_netscape(url, v))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_common_network_args(
+        &self,
         cmd: &mut Command,
         site: &str,
         headers: &HashMap<String, String>,
         cookie_file: Option<&TempCookieFile>,
+        net_opts: &MediaNetworkOptions,
+        js_runtime: Option<&(&'static str, PathBuf)>,
+        force_direct: bool,
     ) {
+        cmd.args(["--retries", "5", "--fragment-retries", "10", "--socket-timeout", "20"]);
+
+        // 外部 JS 运行时（解决 YouTube 2025.11+ EJS/n-challenge 必须依赖 deno/node 的问题）
+        if let Some((kind, path)) = js_runtime {
+            cmd.arg("--js-runtimes")
+                .arg(format!("{kind}:{}", path.to_string_lossy()));
+            if site == "youtube" {
+                cmd.args(["--remote-components", "ejs:github"]);
+            }
+        }
+
+        // Cookie 优先级：任务自带（扩展实时推送）> 用户配置的浏览器自动读取
         if let Some(cf) = cookie_file {
             cmd.arg("--cookies").arg(cf.path());
+        } else {
+            let browser = net_opts.cookies_browser.trim().to_ascii_lowercase();
+            if matches!(
+                browser.as_str(),
+                "chrome" | "edge" | "brave" | "firefox" | "chromium" | "safari"
+            ) {
+                cmd.arg("--cookies-from-browser").arg(browser);
+            }
         }
 
-        let ua = headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
-            .map(|(_, v)| v.as_str())
-            .filter(|s| !s.trim().is_empty());
-        if let Some(ua_val) = ua {
-            cmd.arg("--user-agent").arg(ua_val);
+        // 按站点智能代理分流：国内站点开启直连时显式清空代理避免 B站 412 风控
+        if force_direct || (net_opts.direct_cn_sites && is_cn_direct_site(site)) {
+            cmd.arg("--proxy").arg("");
+        } else if !net_opts.proxy_url.trim().is_empty() {
+            cmd.arg("--proxy").arg(net_opts.proxy_url.trim());
         }
 
-        let referer = headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("referer"))
-            .map(|(_, v)| v.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| default_site_referer(site));
-        if let Some(ref_val) = referer {
-            cmd.arg("--referer").arg(ref_val);
+        // YouTube 不覆盖 User-Agent / Referer，避免破坏 yt-dlp 多客户端 (tv/android/web) 自动切换
+        if site != "youtube" {
+            let ua = headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+                .map(|(_, v)| v.as_str())
+                .filter(|s| !s.trim().is_empty());
+            if let Some(ua_val) = ua {
+                cmd.arg("--user-agent").arg(ua_val);
+            }
+
+            let referer = headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("referer"))
+                .map(|(_, v)| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| default_site_referer(site));
+            if let Some(ref_val) = referer {
+                cmd.arg("--referer").arg(ref_val);
+            }
         }
     }
 
@@ -1200,6 +1700,104 @@ impl MediaEngine {
             let _ = self.db.upsert_task(t);
         }
     }
+}
+
+enum AttemptOutcome {
+    Completed,
+    Cancelled,
+    Failed(String),
+}
+
+fn extract_ytdlp_error_from_stderr(stderr: &str) -> String {
+    let lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if let Some(err_line) = lines.iter().rev().find(|l| l.starts_with("ERROR:")) {
+        return (*err_line).to_string();
+    }
+    if let Some(warn_line) = lines.iter().rev().find(|l| {
+        let low = l.to_ascii_lowercase();
+        low.contains("javascript runtime")
+            || low.contains("403")
+            || low.contains("412")
+            || low.contains("not a bot")
+    }) {
+        return (*warn_line).to_string();
+    }
+    lines.last().copied().unwrap_or_default().to_string()
+}
+
+fn should_retry_youtube_fallback(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    low.contains("403")
+        || low.contains("sabr")
+        || low.contains("requested format is not available")
+        || low.contains("n challenge")
+        || low.contains("nsig")
+        || low.contains("player response")
+        || low.contains("signature")
+}
+
+fn should_retry_bilibili_direct(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    low.contains("412") || low.contains("403") || low.contains("precondition failed")
+}
+
+fn extract_binaries_from_zip(
+    zip_bytes: &[u8],
+    dest_dir: &Path,
+    target_filenames: &[&str],
+) -> Result<(), String> {
+    use std::io::Cursor;
+    let cursor = Cursor::new(zip_bytes);
+    let mut archive =
+        zip::ZipArchive::new(cursor).map_err(|e| format!("打开 ZIP 压缩包失败: {e}"))?;
+    let mut extracted = 0usize;
+
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| format!("读取 ZIP 条目失败: {e}"))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let entry_name = entry.name().replace('\\', "/");
+        let base_name = entry_name.rsplit('/').next().unwrap_or("");
+        if let Some(matched) = target_filenames
+            .iter()
+            .find(|t| t.eq_ignore_ascii_case(base_name))
+        {
+            let tmp_path = dest_dir.join(format!("{matched}.downloading"));
+            let final_path = dest_dir.join(matched);
+            {
+                let mut out_file = std::fs::File::create(&tmp_path)
+                    .map_err(|e| format!("创建目标文件 {matched} 失败: {e}"))?;
+                std::io::copy(&mut entry, &mut out_file)
+                    .map_err(|e| format!("解压 {matched} 失败: {e}"))?;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(
+                    &tmp_path,
+                    std::fs::Permissions::from_mode(0o755),
+                );
+            }
+            std::fs::rename(&tmp_path, &final_path)
+                .map_err(|e| format!("替换 {matched} 失败: {e}"))?;
+            extracted += 1;
+        }
+    }
+
+    if extracted == 0 {
+        return Err(format!(
+            "压缩包中未找到目标可执行文件: {}",
+            target_filenames.join(", ")
+        ));
+    }
+    Ok(())
 }
 
 fn strip_known_media_ext(name: &str) -> &str {
@@ -1324,5 +1922,36 @@ mod tests {
         assert!(txt.contains("# Netscape HTTP Cookie File"));
         assert!(txt.contains("www.bilibili.com\tFALSE\t/\tTRUE\t0\tSESSDATA\tabc123"));
         assert!(txt.contains("bili_jct\txyz"));
+    }
+
+    #[test]
+    fn test_output_template_escaping_and_error_diagnosis() {
+        let tpl = build_output_template("100% 教程：Rust 视频解析.mp4 ");
+        assert_eq!(tpl, "100%% 教程：Rust 视频解析.%(ext)s");
+        assert!(is_cn_direct_site("bilibili"));
+        assert!(!is_cn_direct_site("youtube"));
+
+        let yt_diag = diagnose_ytdlp_error(
+            "youtube",
+            "ERROR: [youtube] abc: Requested format is not available",
+            false,
+            false,
+        );
+        assert!(yt_diag.contains("一键安装 Deno"));
+        assert!(yt_diag.contains("一键安装 FFmpeg"));
+
+        let bili_diag = diagnose_ytdlp_error(
+            "bilibili",
+            "ERROR: [BiliBili] BV1xx: HTTP Error 412: Precondition Failed",
+            true,
+            true,
+        );
+        assert!(bili_diag.contains("412"));
+        assert!(bili_diag.contains("国内站点自动直连"));
+
+        let extracted = extract_ytdlp_error_from_stderr(
+            "WARNING: something\nERROR: [youtube] xyz: Sign in to confirm you're not a bot\n",
+        );
+        assert!(extracted.starts_with("ERROR:"));
     }
 }

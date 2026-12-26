@@ -113,7 +113,7 @@ pub struct MediaProbeResult {
     pub formats: Vec<MediaFormatItem>,
 }
 
-/// yt-dlp / FFmpeg 工具链状态
+/// yt-dlp / FFmpeg / JS 运行时工具链状态
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaToolchainStatus {
@@ -123,6 +123,14 @@ pub struct MediaToolchainStatus {
     pub ffmpeg_found: bool,
     pub ffmpeg_path: Option<String>,
     pub ffmpeg_version: Option<String>,
+    #[serde(default)]
+    pub js_runtime_found: bool,
+    #[serde(default)]
+    pub js_runtime_kind: Option<String>,
+    #[serde(default)]
+    pub js_runtime_path: Option<String>,
+    #[serde(default)]
+    pub js_runtime_version: Option<String>,
 }
 
 /// 任务完整视图模型（前后端共享）
@@ -225,6 +233,12 @@ pub struct AppSettings {
     pub ytdlp_path: String,
     #[serde(default)]
     pub ffmpeg_path: String,
+    #[serde(default)]
+    pub media_proxy_url: String,
+    #[serde(default = "default_true")]
+    pub media_direct_cn_sites: bool,
+    #[serde(default)]
+    pub media_cookies_browser: String,
     // Telegram MTProto 配置（兼容旧版 SQLite JSON 反序列化）
     #[serde(default)]
     pub tg_api_id: i32,
@@ -269,6 +283,9 @@ impl Default for AppSettings {
             media_default_quality: "best".to_string(),
             ytdlp_path: String::new(),
             ffmpeg_path: String::new(),
+            media_proxy_url: String::new(),
+            media_direct_cn_sites: true,
+            media_cookies_browser: String::new(),
             tg_api_id: 0,
             tg_api_hash: String::new(),
             tg_proxy_url: String::new(),

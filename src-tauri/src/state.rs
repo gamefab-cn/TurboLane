@@ -3,7 +3,9 @@ use crate::core::bt_engine::{detect_private_torrent, parse_magnet_hints, BtEngin
 use crate::core::buffer_pool::BufferPool;
 use crate::core::disk_io::{unique_path_if_needed, DiskIoEngine};
 use crate::core::http_engine::HttpEngine;
-use crate::core::media_engine::{detect_media_site, validate_format_selector, MediaEngine};
+use crate::core::media_engine::{
+    detect_media_site, validate_format_selector, MediaEngine, MediaNetworkOptions,
+};
 use crate::core::rate_limiter::RateLimiter;
 use crate::core::tg_engine::{
     export_scanned_media, parse_tg_links, render_tg_filename_template, TgEngine, TgFilenameContext,
@@ -502,7 +504,18 @@ impl AppState {
         Ok(task)
     }
 
-    /// 检测 yt-dlp 与 FFmpeg 工具链状态
+    fn build_media_net_opts(&self) -> MediaNetworkOptions {
+        let settings = self.settings.lock().unwrap().clone();
+        MediaNetworkOptions {
+            custom_ytdlp: settings.ytdlp_path,
+            custom_ffmpeg: settings.ffmpeg_path,
+            proxy_url: settings.media_proxy_url,
+            direct_cn_sites: settings.media_direct_cn_sites,
+            cookies_browser: settings.media_cookies_browser,
+        }
+    }
+
+    /// 检测 yt-dlp / FFmpeg / JS 运行时工具链状态
     pub async fn get_media_toolchain_status(&self) -> MediaToolchainStatus {
         let settings = self.settings.lock().unwrap().clone();
         self.media_engine
@@ -512,7 +525,20 @@ impl AppState {
 
     /// 一键下载并安装官方 yt-dlp 到应用数据目录
     pub async fn install_ytdlp(&self) -> Result<MediaToolchainStatus, String> {
-        self.media_engine.install_ytdlp().await
+        let proxy = self.settings.lock().unwrap().media_proxy_url.clone();
+        self.media_engine.install_ytdlp(&proxy).await
+    }
+
+    /// 一键下载并安装 Deno JS 运行时到应用数据目录（解决 YouTube EJS 挑战）
+    pub async fn install_deno(&self) -> Result<MediaToolchainStatus, String> {
+        let proxy = self.settings.lock().unwrap().media_proxy_url.clone();
+        self.media_engine.install_deno(&proxy).await
+    }
+
+    /// 一键下载并安装 FFmpeg 混流器到应用数据目录（支持 YouTube/B站 1080P/4K DASH 合并）
+    pub async fn install_ffmpeg(&self) -> Result<MediaToolchainStatus, String> {
+        let proxy = self.settings.lock().unwrap().media_proxy_url.clone();
+        self.media_engine.install_ffmpeg(&proxy).await
     }
 
     /// 探测在线视频/音频元数据与可选清晰度格式（YouTube / X / Bilibili / 抖音等）
@@ -522,14 +548,9 @@ impl AppState {
         headers: HashMap<String, String>,
         cookies_txt: Option<String>,
     ) -> Result<MediaProbeResult, String> {
-        let settings = self.settings.lock().unwrap().clone();
+        let net_opts = self.build_media_net_opts();
         self.media_engine
-            .probe_media(
-                &url,
-                &headers,
-                cookies_txt.as_deref(),
-                &settings.ytdlp_path,
-            )
+            .probe_media(&url, &headers, cookies_txt.as_deref(), &net_opts)
             .await
     }
 
@@ -667,10 +688,10 @@ impl AppState {
             let probe_headers = headers;
             tokio::spawn(async move {
                 let cookies = state_clone.media_cookies.lock().unwrap().get(&tid).cloned();
-                let ytdlp_path = state_clone.settings.lock().unwrap().ytdlp_path.clone();
+                let net_opts = state_clone.build_media_net_opts();
                 match state_clone
                     .media_engine
-                    .probe_media(&probe_url, &probe_headers, cookies.as_deref(), &ytdlp_path)
+                    .probe_media(&probe_url, &probe_headers, cookies.as_deref(), &net_opts)
                     .await
                 {
                     Ok(probe) => {
@@ -1586,20 +1607,13 @@ impl AppState {
         let tasks = self.tasks.clone();
         let cancellations = self.cancellations.clone();
         let cookies = self.media_cookies.lock().unwrap().get(&task_id).cloned();
-        let settings = self.settings.lock().unwrap().clone();
+        let net_opts = self.build_media_net_opts();
+        let max_speed = self.settings.lock().unwrap().max_download_speed_kbps;
         let tid = task_id.clone();
 
         tokio::spawn(async move {
             engine
-                .run_task(
-                    tid.clone(),
-                    tasks,
-                    cookies,
-                    settings.ytdlp_path,
-                    settings.ffmpeg_path,
-                    settings.max_download_speed_kbps,
-                    cancel,
-                )
+                .run_task(tid.clone(), tasks, cookies, net_opts, max_speed, cancel)
                 .await;
             cancellations.lock().unwrap().remove(&tid);
         });

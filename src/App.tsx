@@ -58,6 +58,9 @@ const DEFAULT_SETTINGS: AppSettings = {
   mediaDefaultQuality: "best",
   ytdlpPath: "",
   ffmpegPath: "",
+  mediaProxyUrl: "",
+  mediaDirectCnSites: true,
+  mediaCookiesBrowser: "",
   tgApiId: 0,
   tgApiHash: "",
   tgProxyUrl: "",
@@ -75,6 +78,10 @@ const DEFAULT_MEDIA_TOOLCHAIN: MediaToolchainStatus = {
   ffmpegFound: false,
   ffmpegPath: null,
   ffmpegVersion: null,
+  jsRuntimeFound: false,
+  jsRuntimeKind: null,
+  jsRuntimePath: null,
+  jsRuntimeVersion: null,
 };
 
 const DEFAULT_TG_STATUS: TelegramStatus = {
@@ -591,6 +598,52 @@ export function App() {
     }
   };
 
+  const handleInstallDeno = async () => {
+    if (!inTauri) {
+      showToast("浏览器预览模式：将在桌面端自动下载并解压官方 Deno 运行时");
+      return;
+    }
+    try {
+      const next = await api.installDeno();
+      setMediaToolchain(next);
+      showToast(
+        `Deno 安装成功 (${next.jsRuntimeVersion || "已就绪"})，YouTube EJS 求解已解锁`
+      );
+    } catch (e) {
+      showToast(`安装 Deno 失败: ${String(e)}`);
+    }
+  };
+
+  const handleInstallFfmpeg = async () => {
+    if (!inTauri) {
+      showToast("浏览器预览模式：将在桌面端自动下载官方 FFmpeg 混流器");
+      return;
+    }
+    try {
+      const next = await api.installFfmpeg();
+      setMediaToolchain(next);
+      showToast(
+        `FFmpeg 安装成功 (${next.ffmpegVersion || "已就绪"})，现已支持 1080P/4K DASH 混流`
+      );
+    } catch (e) {
+      showToast(`安装 FFmpeg 失败: ${String(e)}`);
+    }
+  };
+
+  const handleRetryTask = async (task: DownloadTask) => {
+    if (!inTauri) {
+      showToast(`预览模式：重试任务 ${task.name}`);
+      return;
+    }
+    try {
+      await api.resumeTask(task.id);
+      await refreshAll();
+      showToast(`已重新启动任务: ${task.name}`);
+    } catch (e) {
+      showToast(`重试失败: ${String(e)}`);
+    }
+  };
+
   const handleUpdateSettings = async (next: AppSettings) => {
     setSettings(next);
     if (inTauri) {
@@ -807,6 +860,7 @@ export function App() {
                 showToast(`打开文件夹失败: ${String(e)}`);
               }
             }}
+            onRetryTask={handleRetryTask}
             onDeleteTask={async (task) => {
               if (!inTauri) {
                 setTasks((prev) => prev.filter((t) => t.id !== task.id));
@@ -822,6 +876,7 @@ export function App() {
             task={selectedTask}
             telemetry={telemetry}
             settings={settings}
+            onRetryTask={handleRetryTask}
             onOpenTaskFolder={async (task) => {
               if (!inTauri) {
                 showToast(`预览模式：打开目录 ${task.saveDir}`);
@@ -859,6 +914,8 @@ export function App() {
             onOpenExtensionDir={handleOpenExtensionDir}
             onRegisterProtocols={handleRegisterProtocols}
             onInstallYtdlp={handleInstallYtdlp}
+            onInstallDeno={handleInstallDeno}
+            onInstallFfmpeg={handleInstallFfmpeg}
             onToggleSetting={(key, value) => {
               handleUpdateSettings({ ...settings, [key]: value });
             }}

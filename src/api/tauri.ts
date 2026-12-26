@@ -97,6 +97,14 @@ export const api = {
     return invoke<MediaToolchainStatus>("install_ytdlp");
   },
 
+  installDeno(): Promise<MediaToolchainStatus> {
+    return invoke<MediaToolchainStatus>("install_deno");
+  },
+
+  installFfmpeg(): Promise<MediaToolchainStatus> {
+    return invoke<MediaToolchainStatus>("install_ffmpeg");
+  },
+
   probeMediaUrl(params: {
     url: string;
     headers?: Record<string, string>;
