@@ -1,6 +1,6 @@
 [package]
 name = "turbolane"
-version = "0.2.0"
+version = "0.2.1"
 description = "TurboLane - Multi-threaded buffered HTTP and BitTorrent/Magnet downloader"
 authors = ["TurboLane Contributors"]
 edition = "2021"
