@@ -1,7 +1,7 @@
 [package]
 name = "turbolane"
 version = "0.1.0"
-description = "TurboLane (极道) — 高性能多线程缓冲与磁力/BT 桌面下载器"
+description = "TurboLane - Multi-threaded buffered HTTP and BitTorrent/Magnet downloader"
 authors = ["TurboLane Contributors"]
 edition = "2021"
 

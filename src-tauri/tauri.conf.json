@@ -32,8 +32,8 @@
     "active": true,
     "targets": "all",
     "category": "Utility",
-    "shortDescription": "TurboLane 极道 — 高性能多线程缓冲与磁力/BT 下载器",
-    "longDescription": "TurboLane (极道) 是一款对标 IDM 的高性能跨平台桌面下载工具，支持 HTTP/HTTPS 多线程动态工作窃取、内存缓冲异步刷盘、BT/磁力链接与内置 Manifest V3 浏览器扩展。",
+    "shortDescription": "TurboLane - Multi-threaded buffered HTTP and BitTorrent/Magnet downloader",
+    "longDescription": "TurboLane is a high-performance cross-platform desktop downloader featuring multi-threaded HTTP work-stealing, tiered memory buffering with async disk I/O, BitTorrent/Magnet support with private tracker protection, and a built-in Manifest V3 browser extension.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -48,7 +48,7 @@
       {
         "ext": ["torrent"],
         "name": "BitTorrent Metadata File",
-        "description": "BitTorrent 种子文件",
+        "description": "BitTorrent Metadata File",
         "mimeType": "application/x-bittorrent"
       }
     ],
