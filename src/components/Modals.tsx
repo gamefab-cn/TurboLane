@@ -1,6 +1,8 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
+  CheckCircle2,
   Download,
+  ExternalLink,
   Film,
   FolderOpen,
   Globe,
@@ -15,9 +17,11 @@ import {
   Upload,
   X,
 } from "lucide-react";
+import { getVersion } from "@tauri-apps/api/app";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import type {
   AppSettings,
+  AppUpdateInfo,
   DownloadTask,
   MediaProbeResult,
   MediaToolchainStatus,
@@ -1007,9 +1011,70 @@ export const SettingsModal: React.FC<{
   settings: AppSettings;
   onClose: () => void;
   onSave: (next: AppSettings) => Promise<void>;
-}> = ({ settings, onClose, onSave }) => {
+  onDownloadUpdateAsset?: (url: string, filename: string) => Promise<void>;
+}> = ({ settings, onClose, onSave, onDownloadUpdateAsset }) => {
+  const inTauri = isTauriRuntime();
   const [form, setForm] = useState<AppSettings>({ ...settings });
   const [saving, setSaving] = useState(false);
+
+  const [currentVersion, setCurrentVersion] = useState("0.2.1");
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [downloadingUpdate, setDownloadingUpdate] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!inTauri) return;
+    getVersion()
+      .then((v) => setCurrentVersion(v))
+      .catch(() => {});
+  }, [inTauri]);
+
+  const handleCheckUpdate = async () => {
+    if (!inTauri) {
+      setUpdateError("浏览器预览模式无法调用桌面端 GitHub 更新检查");
+      return;
+    }
+    setCheckingUpdate(true);
+    setUpdateError(null);
+    try {
+      const info = await api.checkGithubUpdate();
+      setCurrentVersion(info.currentVersion);
+      setUpdateInfo(info);
+    } catch (e) {
+      setUpdateError(String(e));
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const handleOpenReleaseUrl = async (url: string) => {
+    if (!inTauri) {
+      window.open(url, "_blank", "noopener,noreferrer");
+      return;
+    }
+    try {
+      await api.openExternalUrl(url);
+    } catch (e) {
+      setUpdateError(String(e));
+    }
+  };
+
+  const handleDownloadAsset = async () => {
+    if (!updateInfo?.assetDownloadUrl || !onDownloadUpdateAsset) return;
+    setDownloadingUpdate(true);
+    setUpdateError(null);
+    try {
+      await onDownloadUpdateAsset(
+        updateInfo.assetDownloadUrl,
+        updateInfo.assetName || `TurboLane-${updateInfo.tagName}`
+      );
+    } catch (e) {
+      setUpdateError(String(e));
+    } finally {
+      setDownloadingUpdate(false);
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1259,6 +1324,125 @@ export const SettingsModal: React.FC<{
             />
             <span>启用浏览器在线音视频侦测（YouTube / X / 哔哩哔哩 / 抖音 / M3U8）</span>
           </label>
+        </div>
+
+        {/* 软件版本与 GitHub Releases 更新检查 */}
+        <div className="pt-3 border-t border-[#1e283b] space-y-2.5">
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <div className="text-[13px] font-medium text-[#e6edf3]">
+                软件版本与 GitHub 更新
+              </div>
+              <div className="text-[11.5px] text-[#7c8ba4] mt-0.5">
+                当前版本: <span className="font-mono text-[#c5d0e3]">v{currentVersion}</span>
+                {" · "}仓库: <span className="font-mono">gamefab-cn/TurboLane</span>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() =>
+                  handleOpenReleaseUrl("https://github.com/gamefab-cn/TurboLane/releases")
+                }
+                className="px-2.5 py-1.5 rounded-lg bg-[#161e2e] hover:bg-[#1e2940] border border-[#27344d] text-[12px] text-[#b4c2d9] inline-flex items-center gap-1 cursor-pointer"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                Releases
+              </button>
+              <button
+                type="button"
+                disabled={checkingUpdate}
+                onClick={handleCheckUpdate}
+                className="px-3 py-1.5 rounded-lg bg-[#1a2740] hover:bg-[#233454] disabled:opacity-60 border border-[#2f456e] text-[12px] font-medium text-sky-200 inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                {checkingUpdate ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <RefreshCw className="w-3.5 h-3.5 text-sky-400" />
+                )}
+                {checkingUpdate ? "检查中..." : "检查 GitHub 更新"}
+              </button>
+            </div>
+          </div>
+
+          {updateError && (
+            <div className="px-3 py-2 rounded-lg bg-rose-500/15 border border-rose-500/35 text-rose-300 text-[12px] break-all">
+              {updateError}
+            </div>
+          )}
+
+          {updateInfo && (
+            <div
+              className={`rounded-xl border p-3 space-y-2 text-[12px] ${
+                updateInfo.hasUpdate
+                  ? "bg-sky-500/10 border-sky-500/35"
+                  : "bg-emerald-500/10 border-emerald-500/30"
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 font-medium">
+                  {updateInfo.hasUpdate ? (
+                    <>
+                      <Download className="w-4 h-4 text-sky-400 shrink-0" />
+                      <span className="text-sky-200">
+                        发现新版本 {updateInfo.tagName}（当前 v{updateInfo.currentVersion}）
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                      <span className="text-emerald-200">
+                        当前已是最新版本（{updateInfo.tagName}）
+                      </span>
+                    </>
+                  )}
+                </div>
+                {updateInfo.publishedAt && (
+                  <span className="text-[11px] text-[#8d9cb5] shrink-0">
+                    {updateInfo.publishedAt.slice(0, 10)}
+                  </span>
+                )}
+              </div>
+
+              {updateInfo.releaseNotes && (
+                <div className="max-h-[96px] overflow-y-auto rounded-lg bg-[#0d121d] border border-[#22304a] px-2.5 py-2 text-[11.5px] text-[#b9c6db] whitespace-pre-wrap leading-relaxed">
+                  {updateInfo.releaseNotes}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-end gap-2 pt-0.5">
+                <button
+                  type="button"
+                  onClick={() => handleOpenReleaseUrl(updateInfo.releaseUrl)}
+                  className="px-2.5 py-1.5 rounded-lg bg-[#172133] hover:bg-[#202e47] border border-[#2b3b59] text-[#cfe0fb] text-[11.5px] inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  打开发布页
+                </button>
+                {updateInfo.assetDownloadUrl && onDownloadUpdateAsset && (
+                  <button
+                    type="button"
+                    disabled={downloadingUpdate}
+                    onClick={handleDownloadAsset}
+                    className="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-60 text-white text-[11.5px] font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {downloadingUpdate ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Download className="w-3.5 h-3.5" />
+                    )}
+                    {downloadingUpdate
+                      ? "正在创建下载..."
+                      : `高速下载安装包${
+                          updateInfo.assetSize
+                            ? ` (${formatBytes(updateInfo.assetSize)})`
+                            : ""
+                        }`}
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
         </div>
 
         <div className="flex justify-end gap-2.5 pt-2">

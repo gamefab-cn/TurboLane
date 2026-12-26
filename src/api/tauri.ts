@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AppSettings,
+  AppUpdateInfo,
   BrowserIntegrationStatus,
   DownloadTask,
   GlobalTelemetry,
@@ -325,6 +326,14 @@ export const api = {
 
   updateSettings(settings: AppSettings): Promise<AppSettings> {
     return invoke<AppSettings>("update_settings", { settings });
+  },
+
+  checkGithubUpdate(): Promise<AppUpdateInfo> {
+    return invoke<AppUpdateInfo>("check_github_update");
+  },
+
+  openExternalUrl(url: string): Promise<void> {
+    return invoke<void>("open_external_url", { url });
   },
 
   getBrowserIntegrationStatus(): Promise<BrowserIntegrationStatus> {

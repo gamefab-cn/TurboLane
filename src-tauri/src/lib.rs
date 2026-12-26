@@ -251,6 +251,8 @@ pub fn run() {
             commands::refresh_task_link,
             commands::get_settings,
             commands::update_settings,
+            commands::check_github_update,
+            commands::open_external_url,
             commands::get_browser_integration_status,
             commands::install_browser_extension,
             commands::register_system_protocols,

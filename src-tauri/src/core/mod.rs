@@ -580,6 +580,41 @@ pub struct TelegramUploadRequest {
     pub threads: Option<u32>,
 }
 
+/// GitHub 最新版本检查结果
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppUpdateInfo {
+    pub current_version: String,
+    pub latest_version: String,
+    pub tag_name: String,
+    pub has_update: bool,
+    pub release_name: String,
+    pub release_notes: String,
+    pub published_at: Option<String>,
+    pub release_url: String,
+    pub asset_name: Option<String>,
+    pub asset_download_url: Option<String>,
+    pub asset_size: Option<u64>,
+}
+
+/// 解析版本号（兼容前缀 `v` 与后缀 `-beta`），判断 `latest` 是否新于 `current`
+pub fn is_newer_version(current: &str, latest: &str) -> bool {
+    fn parse_tuple(s: &str) -> (u64, u64, u64) {
+        let core = s
+            .trim()
+            .trim_start_matches(['v', 'V'])
+            .split(['-', '+'])
+            .next()
+            .unwrap_or("");
+        let mut parts = core.split('.');
+        let major = parts.next().and_then(|x| x.parse::<u64>().ok()).unwrap_or(0);
+        let minor = parts.next().and_then(|x| x.parse::<u64>().ok()).unwrap_or(0);
+        let patch = parts.next().and_then(|x| x.parse::<u64>().ok()).unwrap_or(0);
+        (major, minor, patch)
+    }
+    parse_tuple(latest) > parse_tuple(current)
+}
+
 /// 全局实时遥测（驱动侧栏与顶栏仪表）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -822,5 +857,15 @@ mod tests {
             normalize_info_hash(&format!("magnet:?xt=urn:btmh:1220{v2}")),
             Some(format!("btmh:1220{v2}"))
         );
+    }
+
+    #[test]
+    fn test_is_newer_version() {
+        assert!(is_newer_version("0.2.1", "v0.2.2"));
+        assert!(is_newer_version("0.2.1", "0.3.0"));
+        assert!(is_newer_version("0.2.1", "1.0.0"));
+        assert!(!is_newer_version("0.2.1", "v0.2.1"));
+        assert!(!is_newer_version("0.2.1", "0.2.0"));
+        assert!(!is_newer_version("0.2.1", "0.1.9"));
     }
 }

@@ -1,10 +1,11 @@
 use crate::bridge::installer;
 use crate::core::{
-    AppSettings, BrowserIntegrationStatus, DownloadTask, GlobalTelemetry, MediaProbeResult,
-    MediaToolchainStatus, TelegramAuthStepResult, TelegramCreateForwardJobRequest,
-    TelegramDialogItem, TelegramExportResult, TelegramForwardJob, TelegramForwardRequest,
-    TelegramForwardResult, TelegramQrLoginState, TelegramScanFilter, TelegramScanResult,
-    TelegramScannedMedia, TelegramStatus, TelegramUploadJob, TelegramUploadRequest,
+    is_newer_version, AppSettings, AppUpdateInfo, BrowserIntegrationStatus, DownloadTask,
+    GlobalTelemetry, MediaProbeResult, MediaToolchainStatus, TelegramAuthStepResult,
+    TelegramCreateForwardJobRequest, TelegramDialogItem, TelegramExportResult, TelegramForwardJob,
+    TelegramForwardRequest, TelegramForwardResult, TelegramQrLoginState, TelegramScanFilter,
+    TelegramScanResult, TelegramScannedMedia, TelegramStatus, TelegramUploadJob,
+    TelegramUploadRequest,
 };
 use crate::state::AppState;
 use base64::Engine as _;
@@ -400,6 +401,202 @@ pub fn update_settings(
     settings: AppSettings,
 ) -> Result<AppSettings, String> {
     state.update_settings(settings)
+}
+
+const GITHUB_REPO: &str = "gamefab-cn/TurboLane";
+
+#[tauri::command]
+pub async fn check_github_update(
+    state: State<'_, Arc<AppState>>,
+) -> Result<AppUpdateInfo, String> {
+    let current_version = env!("CARGO_PKG_VERSION").to_string();
+    let proxy_url = state.get_settings().media_proxy_url;
+
+    let mut builder = reqwest::Client::builder()
+        .user_agent(format!("TurboLane/{current_version}"))
+        .timeout(std::time::Duration::from_secs(15));
+    let clean_proxy = proxy_url.trim();
+    if !clean_proxy.is_empty() {
+        if let Ok(proxy) = reqwest::Proxy::all(clean_proxy) {
+            builder = builder.proxy(proxy);
+        }
+    }
+    let client = builder
+        .build()
+        .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
+
+    let api_url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
+    let api_resp = client
+        .get(&api_url)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await;
+
+    if let Ok(resp) = api_resp {
+        if resp.status().is_success() {
+            let json: serde_json::Value = resp
+                .json()
+                .await
+                .map_err(|e| format!("解析 GitHub Release 响应失败: {e}"))?;
+            let tag_name = json
+                .get("tag_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if !tag_name.is_empty() {
+                let latest_version = tag_name.trim_start_matches(['v', 'V']).to_string();
+                let has_update = is_newer_version(&current_version, &latest_version);
+                let release_name = json
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&tag_name)
+                    .to_string();
+                let release_notes = json
+                    .get("body")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let published_at = json
+                    .get("published_at")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let release_url = json
+                    .get("html_url")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| {
+                        format!("https://github.com/{GITHUB_REPO}/releases/tag/{tag_name}")
+                    });
+
+                let (asset_name, asset_download_url, asset_size) =
+                    pick_platform_release_asset(json.get("assets").and_then(|v| v.as_array()));
+
+                return Ok(AppUpdateInfo {
+                    current_version,
+                    latest_version,
+                    tag_name,
+                    has_update,
+                    release_name,
+                    release_notes,
+                    published_at,
+                    release_url,
+                    asset_name,
+                    asset_download_url,
+                    asset_size,
+                });
+            }
+        }
+    }
+
+    // 兜底：若 GitHub API 触发匿名限流 (403)，通过网页 latest 重定向获取最新标签
+    let latest_web = format!("https://github.com/{GITHUB_REPO}/releases/latest");
+    let resp = client
+        .get(&latest_web)
+        .send()
+        .await
+        .map_err(|e| format!("连接 GitHub 检查更新失败（如无法直连可在设置中配置代理）: {e}"))?;
+    let final_url = resp.url().as_str().to_string();
+    let tag_name = final_url
+        .split("/releases/tag/")
+        .nth(1)
+        .map(|s| s.split(['?', '#', '/']).next().unwrap_or("").trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "暂未在 GitHub Releases 检测到正式发布版本".to_string())?;
+    let latest_version = tag_name.trim_start_matches(['v', 'V']).to_string();
+    let has_update = is_newer_version(&current_version, &latest_version);
+
+    Ok(AppUpdateInfo {
+        current_version,
+        latest_version,
+        tag_name: tag_name.clone(),
+        has_update,
+        release_name: format!("TurboLane {tag_name}"),
+        release_notes: String::new(),
+        published_at: None,
+        release_url: format!("https://github.com/{GITHUB_REPO}/releases/tag/{tag_name}"),
+        asset_name: None,
+        asset_download_url: None,
+        asset_size: None,
+    })
+}
+
+fn pick_platform_release_asset(
+    assets: Option<&Vec<serde_json::Value>>,
+) -> (Option<String>, Option<String>, Option<u64>) {
+    let Some(list) = assets else {
+        return (None, None, None);
+    };
+    let mut best: Option<(i32, String, String, Option<u64>)> = None;
+
+    for item in list {
+        let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(url) = item.get("browser_download_url").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let size = item.get("size").and_then(|v| v.as_u64());
+        let low = name.to_ascii_lowercase();
+
+        let score = if cfg!(target_os = "windows") {
+            if low.ends_with("-setup.exe") || low.ends_with("_x64-setup.exe") {
+                100
+            } else if low.ends_with(".exe") {
+                90
+            } else if low.ends_with(".msi") {
+                80
+            } else {
+                0
+            }
+        } else if cfg!(target_os = "macos") {
+            let arch_match = if cfg!(target_arch = "aarch64") {
+                low.contains("aarch64") || low.contains("arm64")
+            } else {
+                low.contains("x64") || low.contains("x86_64") || low.contains("intel")
+            };
+            if low.ends_with(".dmg") && arch_match {
+                100
+            } else if low.ends_with(".dmg") {
+                70
+            } else if low.ends_with(".app.tar.gz") && arch_match {
+                60
+            } else {
+                0
+            }
+        } else if low.ends_with(".appimage") {
+            100
+        } else if low.ends_with(".deb") {
+            90
+        } else if low.ends_with(".rpm") {
+            80
+        } else {
+            0
+        };
+
+        if score > 0 && best.as_ref().map(|b| score > b.0).unwrap_or(true) {
+            best = Some((score, name.to_string(), url.to_string(), size));
+        }
+    }
+
+    match best {
+        Some((_, n, u, s)) => (Some(n), Some(u), s),
+        None => (None, None, None),
+    }
+}
+
+#[tauri::command]
+pub fn open_external_url(app: tauri::AppHandle, url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://github.com/") || trimmed.starts_with("http://")) {
+        return Err("仅允许打开受信任的外部网页链接".to_string());
+    }
+    use tauri_plugin_opener::OpenerExt;
+    app.opener()
+        .open_url(trimmed, None::<&str>)
+        .map_err(|e| format!("打开浏览器失败: {e}"))
 }
 
 #[tauri::command]

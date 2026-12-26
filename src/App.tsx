@@ -14,7 +14,6 @@ import {
   Settings,
 } from "lucide-react";
 import { api, isTauriRuntime } from "./api/tauri";
-import { TurboLaneLogo } from "./components/BrandIcons";
 import { ExtensionPanel } from "./components/ExtensionPanel";
 import {
   BtFileSelectionModal,
@@ -670,22 +669,6 @@ export function App() {
 
   return (
     <div className="h-screen w-screen bg-[#0d1118] text-[#e6edf3] flex flex-col overflow-hidden">
-      {/* 顶部品牌栏 */}
-      <header className="h-12 px-4 bg-[#101520] border-b border-[#1c2434] flex items-center justify-between shrink-0 select-none">
-        <div className="flex items-center gap-2.5">
-          <TurboLaneLogo className="w-7 h-7" />
-          <div className="leading-tight">
-            <div className="text-[14.5px] font-bold tracking-tight text-[#f0f5fc]">
-              TurboLane
-            </div>
-            <div className="text-[10.5px] text-[#7f8fa9] -mt-0.5">极道</div>
-          </div>
-        </div>
-        <div className="text-[11.5px] text-[#6d7d99]">
-          多线程动态工作窃取 · 在线音视频 (yt-dlp) · 磁力/BT · Telegram MTProto · Manifest V3
-        </div>
-      </header>
-
       {/* 主操作工具栏 */}
       <div className="h-14 px-4 bg-[#111723] border-b border-[#1e2636] flex items-center justify-between gap-3 shrink-0 select-none">
         {/* 左侧操作按钮组 */}
@@ -1076,6 +1059,17 @@ export function App() {
           settings={settings}
           onClose={() => setShowSettings(false)}
           onSave={handleUpdateSettings}
+          onDownloadUpdateAsset={async (url, filename) => {
+            if (!inTauri) {
+              showToast(`预览模式：将高速下载安装包 ${filename}`);
+              return;
+            }
+            const task = await api.addHttpTask({ url, filename });
+            setSelectedTaskId(task.id);
+            await refreshAll();
+            setShowSettings(false);
+            showToast(`已开始高速下载新版安装包: ${task.name}`);
+          }}
         />
       )}
 

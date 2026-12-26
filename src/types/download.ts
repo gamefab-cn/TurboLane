@@ -350,6 +350,20 @@ export interface GlobalTelemetry {
   speedSparkline: number[];
 }
 
+export interface AppUpdateInfo {
+  currentVersion: string;
+  latestVersion: string;
+  tagName: string;
+  hasUpdate: boolean;
+  releaseName: string;
+  releaseNotes: string;
+  publishedAt: string | null;
+  releaseUrl: string;
+  assetName: string | null;
+  assetDownloadUrl: string | null;
+  assetSize: number | null;
+}
+
 export interface BrowserIntegrationStatus {
   chromeDetected: boolean;
   chromeHostInstalled: boolean;
