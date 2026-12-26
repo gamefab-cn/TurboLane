@@ -9,7 +9,10 @@ import { ChromeIcon, EdgeIcon, FirefoxIcon } from "./BrandIcons";
 interface ExtensionPanelProps {
   status: BrowserIntegrationStatus;
   settings: AppSettings;
-  onInstallBrowser: (browser: "chrome" | "edge" | "firefox") => Promise<void>;
+  onInstallBrowser: (
+    browser: "chrome" | "edge" | "firefox",
+    customExtensionId?: string
+  ) => Promise<void>;
   onRegisterProtocols: () => Promise<void>;
   onToggleSetting: (
     key: "smartMagnetDetect" | "takeoverBrowserDownloads",
@@ -26,6 +29,7 @@ export const ExtensionPanel: React.FC<ExtensionPanelProps> = ({
 }) => {
   const [installing, setInstalling] = useState<string | null>(null);
   const [registering, setRegistering] = useState(false);
+  const [customExtId, setCustomExtId] = useState("");
 
   const browsers: {
     id: "chrome" | "edge" | "firefox";
@@ -56,7 +60,7 @@ export const ExtensionPanel: React.FC<ExtensionPanelProps> = ({
   const handleInstall = async (id: "chrome" | "edge" | "firefox") => {
     setInstalling(id);
     try {
-      await onInstallBrowser(id);
+      await onInstallBrowser(id, customExtId.trim() || undefined);
     } finally {
       setInstalling(null);
     }
@@ -121,7 +125,18 @@ export const ExtensionPanel: React.FC<ExtensionPanelProps> = ({
           ))}
         </div>
 
-        <div className="my-5 border-t border-[#1e273a]" />
+        {/* 可选：手动补充自定义扩展 ID（默认已内置固定扩展 ID，无需填写） */}
+        <div className="mt-3">
+          <input
+            type="text"
+            value={customExtId}
+            onChange={(e) => setCustomExtId(e.target.value)}
+            placeholder="自定义扩展 ID（可选，默认自动匹配）"
+            className="w-full px-2.5 py-1.5 rounded-lg bg-[#121824] border border-[#222e45] text-[11.5px] font-mono text-[#c5d4ec] placeholder-[#5f6f8a] focus:outline-none focus:border-blue-500"
+          />
+        </div>
+
+        <div className="my-4 border-t border-[#1e273a]" />
 
         {/* 接管与磁力智能识别开关 */}
         <div className="space-y-4">

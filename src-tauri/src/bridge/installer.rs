@@ -5,10 +5,9 @@ use std::path::{Path, PathBuf};
 pub const NATIVE_HOST_ID: &str = "cn.gamefab.turbolane";
 pub const FIREFOX_ADDON_ID: &str = "turbolane@gamefab.cn";
 
-/// Chrome/Edge 本地离线加载或商店发布时允许通信的扩展 Origin 列表
+/// Chrome/Edge 本地离线加载时由 manifest.json 固定公钥推导的稳定扩展 ID
 const CHROME_ALLOWED_ORIGINS: &[&str] = &[
-    // 开发者模式固定 key 生成的稳定扩展 ID，同时支持通过环境变量扩展
-    "chrome-extension://kpdkfjmphfdkfjgplgmnkhdbigljbkhn/",
+    "chrome-extension://lmeoonoalcgcncagcjlcfmcdfinjmkge/",
 ];
 
 /// 计算存放用户级离线扩展副本的目录
@@ -76,40 +75,11 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// 生成供浏览器启动 Native Host 的包装脚本（因为 Chrome/Firefox Manifest 不允许在 path 字段直接附加 CLI 参数 `--native-host`）
+/// 直接指向当前主程序绝对路径作为 Native Messaging Host：
+/// Chrome/Edge 启动时会传入 `chrome-extension://<id>/`，Firefox 会传入 manifest 路径与插件 ID，
+/// 主程序自动识别进入 stdio Native Host 模式，彻底避免 Windows 下 `.bat` 弹出黑框的问题。
 fn ensure_native_host_launcher() -> Result<PathBuf, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?;
-    let host_dir = dirs::data_local_dir()
-        .or_else(dirs::config_dir)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("TurboLane")
-        .join("native-host");
-    std::fs::create_dir_all(&host_dir).map_err(|e| format!("创建 Native Host 目录失败: {e}"))?;
-
-    #[cfg(windows)]
-    {
-        let bat_path = host_dir.join("turbolane-native-host.bat");
-        let content = format!("@echo off\r\n\"{}\" --native-host %*\r\n", exe.display());
-        std::fs::write(&bat_path, content).map_err(|e| format!("写入启动脚本失败: {e}"))?;
-        Ok(bat_path)
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let sh_path = host_dir.join("turbolane-native-host.sh");
-        let content = format!(
-            "#!/usr/bin/env sh\nexec \"{}\" --native-host \"$@\"\n",
-            exe.display()
-        );
-        std::fs::write(&sh_path, content).map_err(|e| format!("写入启动脚本失败: {e}"))?;
-        let mut perms = std::fs::metadata(&sh_path)
-            .map_err(|e| e.to_string())?
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&sh_path, perms).map_err(|e| e.to_string())?;
-        Ok(sh_path)
-    }
+    std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))
 }
 
 fn build_chromium_manifest(launcher_path: &Path, custom_extension_id: Option<&str>) -> String {

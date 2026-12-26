@@ -88,7 +88,14 @@ async function init() {
         ? "桌面端运行中"
         : "Native Host 就绪";
     } else {
+      const errMsg = String(resp?.error || "");
       statusText.textContent = "未连接桌面端";
+      if (errMsg.toLowerCase().includes("forbidden")) {
+        setFeedback(
+          `扩展 ID (${chrome.runtime.id}) 未授权，请在桌面端重新点击「安装浏览器扩展」或填写该 ID`,
+          true
+        );
+      }
     }
   });
 

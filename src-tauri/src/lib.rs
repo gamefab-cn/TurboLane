@@ -77,8 +77,18 @@ pub fn run() {
 
     let args: Vec<String> = std::env::args().collect();
 
-    // 1. Native Messaging stdio 模式（由浏览器扩展拉起，不创建 GUI 窗口）
-    if args.iter().any(|a| a == "--native-host") {
+    // 1. Native Messaging stdio 模式（支持 --native-host 及 Chrome/Edge/Firefox 直接拉起主程序时传入的扩展参数）
+    let is_native_host = args.iter().skip(1).any(|a| {
+        a == "--native-host"
+            || a.starts_with("chrome-extension://")
+            || a.starts_with("moz-extension://")
+            || a == crate::bridge::installer::FIREFOX_ADDON_ID
+            || a.ends_with(&format!(
+                "{}.json",
+                crate::bridge::installer::NATIVE_HOST_ID
+            ))
+    });
+    if is_native_host {
         let code = native_host::run_native_host_stdio();
         std::process::exit(code);
     }

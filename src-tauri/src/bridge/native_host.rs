@@ -162,9 +162,25 @@ pub async fn send_to_running_instance(msg: &NativeMessage) -> Result<NativeRespo
     use tokio::net::windows::named_pipe::ClientOptions;
 
     let pipe_name = ipc_endpoint();
-    let mut client = ClientOptions::new()
-        .open(&pipe_name)
-        .map_err(|e| format!("无法连接 Windows Named Pipe: {e}"))?;
+    let mut client = None;
+    let mut last_err = String::new();
+    for _ in 0..10 {
+        match ClientOptions::new().open(&pipe_name) {
+            Ok(c) => {
+                client = Some(c);
+                break;
+            }
+            Err(e) if e.raw_os_error() == Some(231) => {
+                // ERROR_PIPE_BUSY: 等待服务端完成下一次管道实例切换
+                last_err = e.to_string();
+                tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+            }
+            Err(e) => {
+                return Err(format!("无法连接 Windows Named Pipe: {e}"));
+            }
+        }
+    }
+    let mut client = client.ok_or_else(|| format!("Windows Named Pipe 繁忙超时: {last_err}"))?;
 
     write_ipc_frame(&mut client, msg)
         .await

@@ -445,13 +445,16 @@ export function App() {
     }
   };
 
-  const handleInstallBrowser = async (browser: "chrome" | "edge" | "firefox") => {
+  const handleInstallBrowser = async (
+    browser: "chrome" | "edge" | "firefox",
+    customExtensionId?: string
+  ) => {
     if (!inTauri) {
       showToast(`浏览器预览模式：将自动注册 ${browser.toUpperCase()} Native Host 并释放扩展`);
       return;
     }
     try {
-      const msg = await api.installBrowserExtension(browser);
+      const msg = await api.installBrowserExtension(browser, customExtensionId);
       const nextStatus = await api.getBrowserIntegrationStatus();
       setIntegration(nextStatus);
       showToast(msg);
