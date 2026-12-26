@@ -311,6 +311,122 @@ pub struct TelegramAuthStepResult {
     pub account: Option<TelegramStatus>,
 }
 
+/// Telegram 对话列表项（频道 / 超级群 / 普通群 / 私聊 / 机器人 / 收藏夹）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelegramDialogItem {
+    /// Bot API 风格对话 ID（频道 -100xxx、群组 -xxx、用户正数）
+    pub peer_id: i64,
+    pub bare_id: i64,
+    /// "saved" | "channel" | "supergroup" | "group" | "user" | "bot"
+    pub dialog_kind: String,
+    pub title: String,
+    pub username: Option<String>,
+    pub unread_count: i32,
+    pub restricted: bool,
+}
+
+/// Telegram 频道/对话媒体扫描过滤条件
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TelegramScanFilter {
+    /// Bot API 对话 ID（优先于 chat_input）
+    pub peer_id: Option<i64>,
+    /// 可选：手动输入 `@username`、`https://t.me/channel`、`me` 或频道 ID
+    pub chat_input: Option<String>,
+    /// 媒体类型白名单："video" | "photo" | "audio" | "document" | "voice" | "sticker"（空表示全部）
+    #[serde(default)]
+    pub media_types: Vec<String>,
+    /// 文件名或消息正文关键词（不区分大小写）
+    pub keyword: Option<String>,
+    /// 扩展名白名单（如 ["mp4", "mkv", "zip"]，不区分大小写，空表示全部）
+    #[serde(default)]
+    pub extensions: Vec<String>,
+    /// 最小文件体积（字节）
+    pub min_size_bytes: Option<u64>,
+    /// 最大文件体积（字节）
+    pub max_size_bytes: Option<u64>,
+    /// 起始时间（Unix 秒）
+    pub date_from: Option<i64>,
+    /// 截止时间（Unix 秒）
+    pub date_to: Option<i64>,
+    /// 单页返回条数上限（默认 60，最大 300）
+    pub limit: Option<usize>,
+    /// 分页游标（从该消息 ID 之前继续扫描）
+    pub offset_id: Option<i32>,
+}
+
+/// 扫描得到的单条 Telegram 媒体元数据
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelegramScannedMedia {
+    pub canonical_url: String,
+    pub peer_id: i64,
+    pub msg_id: i32,
+    pub date: i64,
+    /// "video" | "photo" | "audio" | "document" | "voice" | "sticker"
+    pub media_type: String,
+    pub filename: String,
+    pub ext: String,
+    pub mime_type: Option<String>,
+    pub size: u64,
+    pub dc_id: i32,
+    pub caption: String,
+    pub grouped_id: Option<i64>,
+    pub restricted: bool,
+}
+
+/// 频道/对话媒体扫描分页响应
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelegramScanResult {
+    pub peer_id: i64,
+    pub peer_title: String,
+    pub peer_username: Option<String>,
+    pub restricted: bool,
+    pub items: Vec<TelegramScannedMedia>,
+    pub scanned_messages: usize,
+    pub next_offset_id: Option<i32>,
+    pub has_more: bool,
+}
+
+/// 批量导出结果
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelegramExportResult {
+    pub file_path: String,
+    pub format: String,
+    pub count: usize,
+}
+
+/// 跨频道 / 收藏夹转发请求
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelegramForwardRequest {
+    pub source_peer_id: i64,
+    pub message_ids: Vec<i32>,
+    /// "me"（收藏夹）、"@username" 或 Bot API 对话 ID 字符串（如 "-1001234567890"）
+    pub target_peer: String,
+    /// "auto" | "direct" | "clone" | "reupload"
+    pub mode: String,
+    #[serde(default)]
+    pub drop_author: bool,
+    #[serde(default)]
+    pub drop_caption: bool,
+}
+
+/// 跨频道 / 收藏夹转发执行报告
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelegramForwardResult {
+    pub total: usize,
+    pub succeeded: usize,
+    pub direct_count: usize,
+    pub reuploaded_count: usize,
+    pub failed: usize,
+    pub errors: Vec<String>,
+}
+
 /// 全局实时遥测（驱动侧栏与顶栏仪表）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

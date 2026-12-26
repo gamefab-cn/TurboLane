@@ -1,7 +1,9 @@
 use crate::bridge::installer;
 use crate::core::{
     AppSettings, BrowserIntegrationStatus, DownloadTask, GlobalTelemetry, MediaProbeResult,
-    MediaToolchainStatus, TelegramAuthStepResult, TelegramQrLoginState, TelegramStatus,
+    MediaToolchainStatus, TelegramAuthStepResult, TelegramDialogItem, TelegramExportResult,
+    TelegramForwardRequest, TelegramForwardResult, TelegramQrLoginState, TelegramScanFilter,
+    TelegramScanResult, TelegramScannedMedia, TelegramStatus,
 };
 use crate::state::AppState;
 use base64::Engine as _;
@@ -199,6 +201,53 @@ pub async fn tg_submit_2fa_password(
 #[tauri::command]
 pub async fn tg_logout(state: State<'_, Arc<AppState>>) -> Result<(), String> {
     state.tg_logout().await
+}
+
+#[tauri::command]
+pub async fn tg_list_dialogs(
+    state: State<'_, Arc<AppState>>,
+    limit: Option<usize>,
+) -> Result<Vec<TelegramDialogItem>, String> {
+    state.tg_list_dialogs(limit).await
+}
+
+#[tauri::command]
+pub async fn tg_scan_chat_media(
+    state: State<'_, Arc<AppState>>,
+    filter: TelegramScanFilter,
+) -> Result<TelegramScanResult, String> {
+    state.tg_scan_chat_media(filter).await
+}
+
+#[tauri::command]
+pub async fn tg_enqueue_scanned_items(
+    state: State<'_, Arc<AppState>>,
+    items: Vec<TelegramScannedMedia>,
+    save_dir: Option<String>,
+    threads: Option<u32>,
+) -> Result<Vec<DownloadTask>, String> {
+    state
+        .tg_enqueue_scanned_items(items, save_dir, threads)
+        .await
+}
+
+#[tauri::command]
+pub fn tg_export_scanned_media(
+    state: State<'_, Arc<AppState>>,
+    items: Vec<TelegramScannedMedia>,
+    peer_id: i64,
+    format: String,
+    dest_path: Option<String>,
+) -> Result<TelegramExportResult, String> {
+    state.tg_export_scanned_media(items, peer_id, format, dest_path)
+}
+
+#[tauri::command]
+pub async fn tg_forward_messages(
+    state: State<'_, Arc<AppState>>,
+    request: TelegramForwardRequest,
+) -> Result<TelegramForwardResult, String> {
+    state.tg_forward_messages(request).await
 }
 
 #[tauri::command]

@@ -3,17 +3,20 @@ use crate::core::disk_io::DiskIoEngine;
 use crate::core::rate_limiter::RateLimiter;
 use crate::core::{
     compute_chunk_map, sanitize_filename, AppSettings, DownloadTask, SegmentState, TaskStatus,
-    TelegramAuthStepResult, TelegramQrLoginState, TelegramStatus,
+    TelegramAuthStepResult, TelegramDialogItem, TelegramExportResult, TelegramForwardRequest,
+    TelegramForwardResult, TelegramQrLoginState, TelegramScanFilter, TelegramScanResult,
+    TelegramScannedMedia, TelegramStatus,
 };
 use crate::db::Database;
 use base64::Engine as _;
 use grammers_client::client::{LoginToken, PasswordToken};
 use grammers_client::media::{Downloadable, Media};
-use grammers_client::message::Message;
+use grammers_client::message::{InputMessage, Message};
+use grammers_client::peer::Peer;
 use grammers_client::Client;
 use grammers_mtsender::{ConnectionParams, InvocationError, SenderPool, SenderPoolHandle};
 use grammers_session::types::{
-    ChannelState, DcOption, PeerId, PeerInfo, PeerRef, UpdateState, UpdatesState,
+    ChannelState, DcOption, PeerId, PeerInfo, PeerKind, PeerRef, UpdateState, UpdatesState,
 };
 use grammers_session::{BoxFuture, Session, SessionData};
 use grammers_tl_types as tl;
@@ -22,10 +25,11 @@ use qrcode::QrCode;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::io::AsyncWriteExt;
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tokio::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -229,11 +233,13 @@ impl Session for TgSessionStore {
     }
 }
 
-/// 解析后的 Telegram 消息链接目标（支持公开频道、私有/受限频道、话题与范围批量）
+/// 解析后的 Telegram 消息链接目标（支持公开频道、私有/受限频道、任意对话 ID、收藏夹与范围批量）
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TgPeerTarget {
     Username(String),
     PrivateChannel(i64),
+    DialogId(i64),
+    SelfUser,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -243,20 +249,114 @@ pub struct TgLinkTarget {
     pub canonical_url: String,
 }
 
+/// 解析对话目标输入（支持 "me" / "@username" / "https://t.me/channel" / "https://t.me/c/123" / Bot API 数字 ID）
+pub fn parse_peer_spec(raw: &str) -> Result<TgPeerTarget, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("目标对话不能为空".to_string());
+    }
+    if trimmed.eq_ignore_ascii_case("me")
+        || trimmed.eq_ignore_ascii_case("saved")
+        || trimmed == "收藏夹"
+    {
+        return Ok(TgPeerTarget::SelfUser);
+    }
+
+    if let Ok(num) = trimmed.parse::<i64>() {
+        if PeerId::from_bot_api_dialog_id(num).is_some() {
+            return Ok(TgPeerTarget::DialogId(num));
+        }
+        if num > 0 {
+            return Ok(TgPeerTarget::PrivateChannel(num));
+        }
+        return Err(format!("无效的 Telegram 对话 ID: {trimmed}"));
+    }
+
+    let normalized = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else if trimmed.starts_with("t.me/") || trimmed.starts_with("telegram.me/") {
+        format!("https://{trimmed}")
+    } else {
+        let handle = trimmed.trim_start_matches('@');
+        if !handle.is_empty() && handle.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Ok(TgPeerTarget::Username(handle.to_string()));
+        }
+        return Err(format!("无法识别的 Telegram 对话标识: {trimmed}"));
+    };
+
+    let parsed = url::Url::parse(&normalized).map_err(|_| format!("无效链接: {trimmed}"))?;
+    let segs: Vec<&str> = parsed
+        .path_segments()
+        .map(|s| s.filter(|p| !p.is_empty()).collect())
+        .unwrap_or_default();
+
+    if segs.first().is_some_and(|s| s.eq_ignore_ascii_case("c")) && segs.len() >= 2 {
+        if let Ok(cid) = segs[1].parse::<i64>() {
+            return Ok(TgPeerTarget::PrivateChannel(cid));
+        }
+    }
+    if segs.first().is_some_and(|s| s.eq_ignore_ascii_case("s")) && segs.len() >= 2 {
+        return Ok(TgPeerTarget::Username(
+            segs[1].trim_start_matches('@').to_string(),
+        ));
+    }
+    if let Some(first) = segs.first() {
+        let u = first.trim_start_matches('@');
+        if !u.is_empty() && !u.starts_with('+') {
+            return Ok(TgPeerTarget::Username(u.to_string()));
+        }
+    }
+    Err(format!("无法从链接解析 Telegram 对话: {trimmed}"))
+}
+
 /// 解析单条或多条 Telegram 链接：
 /// - `https://t.me/<username>/<msg_id>` 或 `https://t.me/s/<username>/<msg_id>`
 /// - `https://t.me/<username>/<topic_id>/<msg_id>`
 /// - `https://t.me/c/<channel_id>/<msg_id>` 或 `https://t.me/c/<channel_id>/<topic_id>/<msg_id>`
+/// - `tg://peer/<bot_api_dialog_id|me>/<msg_id>`（内部通用对话链接，兼容收藏夹、私聊与基础群组）
 /// - 支持范围：`https://t.me/c/123456/100-105`（单次上限展开 50 条）
 pub fn parse_tg_links(raw_input: &str) -> Vec<TgLinkTarget> {
     let mut results = Vec::new();
     let mut seen = HashSet::new();
 
     for token in raw_input.split_whitespace() {
-        let cleaned = token.trim().trim_matches(|c| matches!(c, ',' | ';' | '"' | '\''));
+        let cleaned = token
+            .trim()
+            .trim_matches(|c| matches!(c, ',' | ';' | '"' | '\''));
         if cleaned.is_empty() {
             continue;
         }
+
+        // 支持内部通用对话链接：tg://peer/<bot_api_id|me>/<msg_id>
+        if let Some(rest) = cleaned.strip_prefix("tg://peer/") {
+            let clean_rest = rest.split(['?', '#']).next().unwrap_or("");
+            let parts: Vec<&str> = clean_rest.split('/').filter(|s| !s.is_empty()).collect();
+            if parts.len() >= 2 {
+                let peer = if parts[0].eq_ignore_ascii_case("me") {
+                    Some(TgPeerTarget::SelfUser)
+                } else {
+                    parts[0].parse::<i64>().ok().map(TgPeerTarget::DialogId)
+                };
+                if let Some(peer) = peer {
+                    for msg_id in expand_message_ids(parts[1]) {
+                        let canonical_url = match &peer {
+                            TgPeerTarget::SelfUser => format!("tg://peer/me/{msg_id}"),
+                            TgPeerTarget::DialogId(id) => format!("tg://peer/{id}/{msg_id}"),
+                            _ => unreachable!(),
+                        };
+                        if seen.insert(canonical_url.clone()) {
+                            results.push(TgLinkTarget {
+                                peer: peer.clone(),
+                                message_id: msg_id,
+                                canonical_url,
+                            });
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
         let normalized = if cleaned.starts_with("http://") || cleaned.starts_with("https://") {
             cleaned.to_string()
         } else if cleaned.starts_with("t.me/") || cleaned.starts_with("telegram.me/") {
@@ -305,6 +405,8 @@ pub fn parse_tg_links(raw_input: &str) -> Vec<TgLinkTarget> {
             let canonical_url = match &peer {
                 TgPeerTarget::Username(u) => format!("https://t.me/{u}/{msg_id}"),
                 TgPeerTarget::PrivateChannel(cid) => format!("https://t.me/c/{cid}/{msg_id}"),
+                TgPeerTarget::DialogId(id) => format!("tg://peer/{id}/{msg_id}"),
+                TgPeerTarget::SelfUser => format!("tg://peer/me/{msg_id}"),
             };
             if seen.insert(canonical_url.clone()) {
                 results.push(TgLinkTarget {
@@ -569,6 +671,7 @@ pub struct TgEngine {
     runtime: AsyncMutex<Option<Arc<TgRuntime>>>,
     pending_phone_token: AsyncMutex<Option<LoginToken>>,
     pending_password_token: AsyncMutex<Option<PasswordToken>>,
+    download_semaphore: Arc<Semaphore>,
     buffer_pool: BufferPool,
     rate_limiter: RateLimiter,
     db: Database,
@@ -586,6 +689,7 @@ impl TgEngine {
             runtime: AsyncMutex::new(None),
             pending_phone_token: AsyncMutex::new(None),
             pending_password_token: AsyncMutex::new(None),
+            download_semaphore: Arc::new(Semaphore::new(3)),
             buffer_pool,
             rate_limiter,
             db,
@@ -974,12 +1078,660 @@ impl TgEngine {
         Ok(resolved)
     }
 
+    /// 拉取当前账号对话列表（收藏夹 / 公开与私有频道 / 超级群 / 普通群 / 私聊 / 机器人）
+    pub async fn list_dialogs(
+        &self,
+        settings: &AppSettings,
+        limit: usize,
+    ) -> Result<Vec<TelegramDialogItem>, String> {
+        let rt = self.ensure_runtime(settings).await?;
+        if !rt.client.is_authorized().await.unwrap_or(false) {
+            return Err("Telegram 尚未登录，请先扫码或手机号登录".to_string());
+        }
+
+        let max_items = limit.clamp(1, 500);
+        let mut dialogs = rt.client.iter_dialogs();
+        let mut items = Vec::new();
+        let mut seen = HashSet::new();
+
+        while items.len() < max_items {
+            let Some(dialog) = dialogs
+                .next()
+                .await
+                .map_err(|e| format!("拉取 Telegram 对话列表失败: {e}"))?
+            else {
+                break;
+            };
+
+            let peer = dialog.peer();
+            let pid = peer.id();
+            let bot_api_id = pid.bot_api_dialog_id_unchecked();
+            if !seen.insert(bot_api_id) {
+                continue;
+            }
+            let bare_id = pid.bare_id_unchecked();
+            let unread_count = match &dialog.raw {
+                tl::enums::Dialog::Dialog(d) => d.unread_count,
+                _ => 0,
+            };
+
+            let (dialog_kind, title, username, restricted) = describe_peer(peer);
+            items.push(TelegramDialogItem {
+                peer_id: bot_api_id,
+                bare_id,
+                dialog_kind,
+                title,
+                username,
+                unread_count,
+                restricted,
+            });
+        }
+
+        // 若收藏夹尚未出现在前列，主动补一条置顶入口方便快速浏览与转发
+        if let Ok(me) = rt.client.get_me().await {
+            let my_id = me.id().bot_api_dialog_id_unchecked();
+            if !seen.contains(&my_id) {
+                items.insert(
+                    0,
+                    TelegramDialogItem {
+                        peer_id: my_id,
+                        bare_id: me.id().bare_id_unchecked(),
+                        dialog_kind: "saved".to_string(),
+                        title: "收藏夹 (Saved Messages)".to_string(),
+                        username: me.username().map(|s| s.to_string()),
+                        unread_count: 0,
+                        restricted: false,
+                    },
+                );
+            }
+        }
+
+        Ok(items)
+    }
+
+    /// 扫描指定频道/群组/私聊/收藏夹中的媒体消息，支持多维度过滤与分页游标
+    pub async fn scan_chat_media(
+        &self,
+        settings: &AppSettings,
+        filter: &TelegramScanFilter,
+    ) -> Result<TelegramScanResult, String> {
+        let rt = self.ensure_runtime(settings).await?;
+        if !rt.client.is_authorized().await.unwrap_or(false) {
+            return Err("Telegram 尚未登录，请先扫码或手机号登录".to_string());
+        }
+
+        let target = if let Some(pid) = filter.peer_id {
+            TgPeerTarget::DialogId(pid)
+        } else if let Some(raw) = filter.chat_input.as_deref().filter(|s| !s.trim().is_empty()) {
+            parse_peer_spec(raw)?
+        } else {
+            return Err("请选择一个对话或输入频道 @username / 链接".to_string());
+        };
+
+        let (peer_ref, peer_title, peer_username, peer_restricted) =
+            self.resolve_peer_with_meta(&rt.client, &target).await?;
+        let bot_api_id = peer_ref.id.bot_api_dialog_id_unchecked();
+        let bare_id = peer_ref.id.bare_id_unchecked();
+        let home_dc = self.session.home_dc_sync();
+
+        let target_limit = filter.limit.unwrap_or(60).clamp(1, 300);
+        let max_scan_msgs = (target_limit * 12).clamp(200, 3000);
+
+        let mut iter = rt.client.iter_messages(peer_ref);
+        if let Some(oid) = filter.offset_id {
+            if oid > 0 {
+                iter = iter.offset_id(oid);
+            }
+        }
+
+        let mut items = Vec::new();
+        let mut scanned_messages = 0usize;
+        let mut last_msg_id: Option<i32> = None;
+        let mut reached_end = false;
+
+        while items.len() < target_limit && scanned_messages < max_scan_msgs {
+            let next_msg = match iter.next().await {
+                Ok(Some(m)) => m,
+                Ok(None) => {
+                    reached_end = true;
+                    break;
+                }
+                Err(InvocationError::Rpc(err)) if err.name == "FLOOD_WAIT" => {
+                    let wait = err.value.unwrap_or(3).min(20) as u64;
+                    tokio::time::sleep(Duration::from_secs(wait)).await;
+                    continue;
+                }
+                Err(e) => {
+                    if items.is_empty() {
+                        return Err(format!("扫描对话媒体失败: {e}"));
+                    }
+                    break;
+                }
+            };
+
+            scanned_messages += 1;
+            last_msg_id = Some(next_msg.id());
+
+            let msg_date = next_msg.date().as_second();
+            if let Some(date_to) = filter.date_to {
+                if msg_date > date_to {
+                    continue;
+                }
+            }
+            if let Some(date_from) = filter.date_from {
+                if msg_date < date_from {
+                    reached_end = true;
+                    break;
+                }
+            }
+
+            let Some(scanned) = extract_scanned_media(
+                &next_msg,
+                peer_ref.id,
+                bot_api_id,
+                bare_id,
+                peer_username.as_deref(),
+                peer_restricted,
+                home_dc,
+            ) else {
+                continue;
+            };
+
+            if matches_scan_filter(&scanned, filter) {
+                items.push(scanned);
+            }
+        }
+
+        let has_more = !reached_end && last_msg_id.is_some();
+        Ok(TelegramScanResult {
+            peer_id: bot_api_id,
+            peer_title,
+            peer_username,
+            restricted: peer_restricted,
+            items,
+            scanned_messages,
+            next_offset_id: if has_more { last_msg_id } else { None },
+            has_more,
+        })
+    }
+
+    /// 跨频道 / 收藏夹转发（支持 direct 原样转发、clone 隐藏来源、reupload 受限频道下载重传、auto 自动降级）
+    pub async fn forward_messages(
+        &self,
+        settings: &AppSettings,
+        req: &TelegramForwardRequest,
+    ) -> Result<TelegramForwardResult, String> {
+        let rt = self.ensure_runtime(settings).await?;
+        if !rt.client.is_authorized().await.unwrap_or(false) {
+            return Err("Telegram 尚未登录，请先扫码或手机号登录".to_string());
+        }
+        if req.message_ids.is_empty() {
+            return Err("请至少选择一条要转发的消息".to_string());
+        }
+
+        let source_ref = self
+            .resolve_peer_ref(&rt.client, &TgPeerTarget::DialogId(req.source_peer_id))
+            .await?;
+        let target_spec = parse_peer_spec(&req.target_peer)?;
+        let target_ref = self.resolve_peer_ref(&rt.client, &target_spec).await?;
+
+        let mode = req.mode.trim().to_ascii_lowercase();
+        let drop_author = req.drop_author || mode == "clone";
+        let mut sorted_ids = req.message_ids.clone();
+        sorted_ids.sort_unstable();
+        sorted_ids.dedup();
+
+        let mut report = TelegramForwardResult {
+            total: sorted_ids.len(),
+            succeeded: 0,
+            direct_count: 0,
+            reuploaded_count: 0,
+            failed: 0,
+            errors: Vec::new(),
+        };
+
+        for chunk in sorted_ids.chunks(20) {
+            if mode == "reupload" {
+                self.reupload_batch(
+                    &rt,
+                    settings,
+                    source_ref,
+                    target_ref,
+                    chunk,
+                    req.drop_caption,
+                    &mut report,
+                )
+                .await;
+                continue;
+            }
+
+            let random_ids: Vec<i64> = chunk
+                .iter()
+                .map(|_| uuid::Uuid::new_v4().as_u128() as i64)
+                .collect();
+
+            let fwd_req = tl::functions::messages::ForwardMessages {
+                silent: false,
+                background: false,
+                with_my_score: false,
+                drop_author,
+                drop_media_captions: req.drop_caption,
+                noforwards: false,
+                allow_paid_floodskip: false,
+                from_peer: source_ref.into(),
+                id: chunk.to_vec(),
+                random_id: random_ids,
+                to_peer: target_ref.into(),
+                top_msg_id: None,
+                reply_to: None,
+                schedule_date: None,
+                schedule_repeat_period: None,
+                send_as: None,
+                quick_reply_shortcut: None,
+                effect: None,
+                video_timestamp: None,
+                allow_paid_stars: None,
+                suggested_post: None,
+                from_ephemeral: false,
+            };
+
+            match rt.client.invoke(&fwd_req).await {
+                Ok(_) => {
+                    report.direct_count += chunk.len();
+                    report.succeeded += chunk.len();
+                }
+                Err(InvocationError::Rpc(err))
+                    if mode == "auto"
+                        && (err.name.contains("FORWARDS_RESTRICTED")
+                            || err.name.contains("PROTECTED")
+                            || err.name == "MESSAGE_ID_INVALID") =>
+                {
+                    // 受限频道禁止直接转发时，auto 模式自动降级为下载后重传
+                    self.reupload_batch(
+                        &rt,
+                        settings,
+                        source_ref,
+                        target_ref,
+                        chunk,
+                        req.drop_caption,
+                        &mut report,
+                    )
+                    .await;
+                }
+                Err(InvocationError::Rpc(err)) if err.name == "FLOOD_WAIT" => {
+                    let wait = err.value.unwrap_or(5).min(30) as u64;
+                    tokio::time::sleep(Duration::from_secs(wait)).await;
+                    match rt.client.invoke(&fwd_req).await {
+                        Ok(_) => {
+                            report.direct_count += chunk.len();
+                            report.succeeded += chunk.len();
+                        }
+                        Err(e2) => {
+                            report.failed += chunk.len();
+                            report.errors.push(format!("转发批次失败: {e2}"));
+                        }
+                    }
+                }
+                Err(e) => {
+                    report.failed += chunk.len();
+                    report.errors.push(format!("转发失败: {e}"));
+                }
+            }
+        }
+
+        Ok(report)
+    }
+
+    async fn reupload_batch(
+        &self,
+        rt: &Arc<TgRuntime>,
+        settings: &AppSettings,
+        source_ref: PeerRef,
+        target_ref: PeerRef,
+        msg_ids: &[i32],
+        drop_caption: bool,
+        report: &mut TelegramForwardResult,
+    ) {
+        let msgs = match rt.client.get_messages_by_id(source_ref, msg_ids).await {
+            Ok(m) => m,
+            Err(e) => {
+                report.failed += msg_ids.len();
+                report.errors.push(format!("读取源消息失败: {e}"));
+                return;
+            }
+        };
+
+        let home_dc = self.session.home_dc_sync();
+        let peer_target = TgPeerTarget::DialogId(source_ref.id.bot_api_dialog_id_unchecked());
+
+        for msg_opt in msgs {
+            let Some(msg) = msg_opt else {
+                report.failed += 1;
+                report.errors.push("部分源消息不存在或已删除".to_string());
+                continue;
+            };
+
+            let caption = if drop_caption {
+                String::new()
+            } else {
+                msg.text().to_string()
+            };
+
+            let Some(media) = msg.media() else {
+                if !caption.is_empty() {
+                    match rt
+                        .client
+                        .send_message(target_ref, InputMessage::new().text(caption))
+                        .await
+                    {
+                        Ok(_) => {
+                            report.reuploaded_count += 1;
+                            report.succeeded += 1;
+                        }
+                        Err(e) => {
+                            report.failed += 1;
+                            report.errors.push(format!("消息 #{} 重发文本失败: {e}", msg.id()));
+                        }
+                    }
+                } else {
+                    report.failed += 1;
+                    report.errors.push(format!("消息 #{} 无可转发内容", msg.id()));
+                }
+                continue;
+            };
+
+            let Some(resolved) =
+                extract_media_from_message(&peer_target, source_ref, &msg, home_dc)
+            else {
+                report.failed += 1;
+                report.errors.push(format!("消息 #{} 媒体类型暂不支持重传", msg.id()));
+                continue;
+            };
+
+            let is_photo = matches!(media, Media::Photo(_));
+            let mime_opt = match &media {
+                Media::Document(d) => d.mime_type().map(|s| s.to_string()),
+                _ => None,
+            };
+
+            let tmp_name = format!(
+                "turbolane_tg_reup_{}_{}",
+                uuid::Uuid::new_v4().simple(),
+                sanitize_filename(&resolved.filename)
+            );
+            let tmp_path = std::env::temp_dir().join(tmp_name);
+
+            let dl_res = self
+                .download_media_to_temp(rt, settings, &resolved, &tmp_path)
+                .await;
+            if let Err(e) = dl_res {
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                report.failed += 1;
+                report.errors.push(format!("消息 #{} 下载中转失败: {e}", msg.id()));
+                continue;
+            }
+
+            let mut up_file = match tokio::fs::File::open(&tmp_path).await {
+                Ok(f) => f,
+                Err(e) => {
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                    report.failed += 1;
+                    report.errors.push(format!("消息 #{} 打开临时文件失败: {e}", msg.id()));
+                    continue;
+                }
+            };
+            let file_size = up_file
+                .metadata()
+                .await
+                .map(|m| m.len() as usize)
+                .unwrap_or(0);
+            let uploaded = match rt
+                .client
+                .upload_stream(&mut up_file, file_size, resolved.filename.clone())
+                .await
+            {
+                Ok(u) => u,
+                Err(e) => {
+                    drop(up_file);
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                    report.failed += 1;
+                    report.errors.push(format!("消息 #{} 上传失败: {e}", msg.id()));
+                    continue;
+                }
+            };
+            drop(up_file);
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+
+            let mut out_msg = InputMessage::new();
+            if !caption.is_empty() {
+                out_msg = out_msg.text(caption);
+            }
+            out_msg = if is_photo {
+                out_msg.photo(uploaded)
+            } else {
+                let mut m = out_msg.document(uploaded);
+                if let Some(mime) = mime_opt.as_deref() {
+                    m = m.mime_type(mime);
+                }
+                m
+            };
+
+            match rt.client.send_message(target_ref, out_msg).await {
+                Ok(_) => {
+                    report.reuploaded_count += 1;
+                    report.succeeded += 1;
+                }
+                Err(e) => {
+                    report.failed += 1;
+                    report.errors.push(format!("消息 #{} 发送至目标对话失败: {e}", msg.id()));
+                }
+            }
+
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    async fn download_media_to_temp(
+        &self,
+        rt: &Arc<TgRuntime>,
+        settings: &AppSettings,
+        media: &ResolvedTgMedia,
+        dest: &Path,
+    ) -> Result<(), String> {
+        let mut current_dc = media.dc_id.max(1);
+        rt.ensure_dc_authorized(current_dc, &self.session).await?;
+        let takeout_id = if settings.tg_use_takeout {
+            rt.get_or_init_takeout().await
+        } else {
+            None
+        };
+
+        let mut file = tokio::fs::File::create(dest)
+            .await
+            .map_err(|e| format!("创建临时中转文件失败: {e}"))?;
+        let mut offset: u64 = 0;
+        let handle = rt.next_worker_handle();
+
+        loop {
+            let get_file_req = tl::functions::upload::GetFile {
+                precise: true,
+                cdn_supported: false,
+                location: media.location.clone(),
+                offset: offset as i64,
+                limit: TG_CHUNK_SIZE as i32,
+            };
+
+            let resp = if let Some(tid) = takeout_id {
+                let wrapped = tl::functions::InvokeWithTakeout {
+                    takeout_id: tid,
+                    query: get_file_req,
+                };
+                handle.invoke_in_dc(current_dc, &wrapped).await
+            } else {
+                handle.invoke_in_dc(current_dc, &get_file_req).await
+            };
+
+            match resp {
+                Ok(tl::enums::upload::File::File(f)) => {
+                    if f.bytes.is_empty() {
+                        break;
+                    }
+                    file.write_all(&f.bytes)
+                        .await
+                        .map_err(|e| format!("写入临时文件失败: {e}"))?;
+                    offset += f.bytes.len() as u64;
+                    if (f.bytes.len() as u64) < TG_CHUNK_SIZE
+                        || (media.total_size > 0 && offset >= media.total_size)
+                    {
+                        break;
+                    }
+                }
+                Ok(tl::enums::upload::File::CdnRedirect(_)) => {
+                    return Err("暂不支持 CDN 重定向中转".to_string());
+                }
+                Err(InvocationError::Rpc(err)) if err.code == FILE_MIGRATE_ERROR => {
+                    if let Some(new_dc) = err.value {
+                        current_dc = new_dc as i32;
+                        rt.ensure_dc_authorized(current_dc, &self.session).await?;
+                        continue;
+                    }
+                    return Err(format!("文件 DC 迁移失败: {err}"));
+                }
+                Err(InvocationError::Rpc(err)) if err.name == "FLOOD_WAIT" => {
+                    let wait = err.value.unwrap_or(3).min(30) as u64;
+                    tokio::time::sleep(Duration::from_secs(wait)).await;
+                }
+                Err(e) => return Err(format!("拉取文件分块失败: {e}")),
+            }
+        }
+
+        file.flush().await.map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    async fn resolve_peer_with_meta(
+        &self,
+        client: &Client,
+        peer: &TgPeerTarget,
+    ) -> Result<(PeerRef, String, Option<String>, bool), String> {
+        match peer {
+            TgPeerTarget::SelfUser => {
+                let me = client
+                    .get_me()
+                    .await
+                    .map_err(|e| format!("获取当前用户信息失败: {e}"))?;
+                let pref = me
+                    .to_ref()
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| PeerId::self_user().to_ambient_ref());
+                Ok((
+                    pref,
+                    "收藏夹 (Saved Messages)".to_string(),
+                    me.username().map(|s| s.to_string()),
+                    false,
+                ))
+            }
+            TgPeerTarget::Username(username) => {
+                let resolved = client
+                    .resolve_username(username)
+                    .await
+                    .map_err(|e| format!("解析公开频道 @{username} 失败: {e}"))?
+                    .ok_or_else(|| format!("未找到频道或用户 @{username}"))?;
+                let (_, title, uname, restricted) = describe_peer(&resolved);
+                let pref = resolved
+                    .to_ref()
+                    .await
+                    .map_err(|e| format!("读取 @{username} 凭证失败: {e}"))?
+                    .ok_or_else(|| format!("无法获取 @{username} 的访问凭证"))?;
+                Ok((pref, title, uname, restricted))
+            }
+            TgPeerTarget::PrivateChannel(channel_id) => {
+                let pid = PeerId::channel(*channel_id)
+                    .ok_or_else(|| format!("非法的私有频道 ID: {channel_id}"))?;
+                self.find_dialog_meta_by_pid(client, pid).await
+            }
+            TgPeerTarget::DialogId(bot_api_id) => {
+                let pid = PeerId::from_bot_api_dialog_id(*bot_api_id)
+                    .ok_or_else(|| format!("非法的对话 ID: {bot_api_id}"))?;
+                self.find_dialog_meta_by_pid(client, pid).await
+            }
+        }
+    }
+
+    async fn find_dialog_meta_by_pid(
+        &self,
+        client: &Client,
+        pid: PeerId,
+    ) -> Result<(PeerRef, String, Option<String>, bool), String> {
+        if let Ok(me) = client.get_me().await {
+            if me.id() == pid {
+                let pref = me
+                    .to_ref()
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| PeerId::self_user().to_ambient_ref());
+                return Ok((
+                    pref,
+                    "收藏夹 (Saved Messages)".to_string(),
+                    me.username().map(|s| s.to_string()),
+                    false,
+                ));
+            }
+        }
+
+        let mut dialogs = client.iter_dialogs();
+        while let Some(dialog) = dialogs
+            .next()
+            .await
+            .map_err(|e| format!("检索对话元数据失败: {e}"))?
+        {
+            let p = dialog.peer();
+            if p.id() == pid {
+                let (_, title, uname, restricted) = describe_peer(p);
+                let pref = p
+                    .to_ref()
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| dialog.peer_ref());
+                return Ok((pref, title, uname, restricted));
+            }
+        }
+
+        if pid.kind() == PeerKind::Chat {
+            return Ok((
+                pid.to_ambient_ref(),
+                format!("群组 {}", pid.bare_id_unchecked()),
+                None,
+                false,
+            ));
+        }
+
+        if let Some(cached) = self.session.get_cached_peer_ref(pid) {
+            return Ok((
+                cached,
+                format!("对话 {}", pid.bot_api_dialog_id_unchecked()),
+                None,
+                false,
+            ));
+        }
+
+        Err(format!(
+            "未在对话列表中找到 ID 为 {} 的对话，请确认账号已加入该频道/群组",
+            pid.bot_api_dialog_id_unchecked()
+        ))
+    }
+
     async fn resolve_peer_ref(
         &self,
         client: &Client,
         peer: &TgPeerTarget,
     ) -> Result<PeerRef, String> {
         match peer {
+            TgPeerTarget::SelfUser => Ok(PeerId::self_user().to_ambient_ref()),
             TgPeerTarget::Username(username) => {
                 let resolved = client
                     .resolve_username(username)
@@ -995,34 +1747,57 @@ impl TgEngine {
             TgPeerTarget::PrivateChannel(channel_id) => {
                 let pid = PeerId::channel(*channel_id)
                     .ok_or_else(|| format!("非法的私有频道 ID: {channel_id}"))?;
-                if let Some(cached) = self.session.get_cached_peer_ref(pid) {
-                    return Ok(cached);
-                }
-                // 缓存未命中时扫描账号会话列表预热 access_hash（支持所有私有/防转发频道）
-                let mut dialogs = client.iter_dialogs();
-                while let Some(dialog) = dialogs
-                    .next()
-                    .await
-                    .map_err(|e| format!("加载私有频道列表失败: {e}"))?
-                {
-                    let peer = dialog.peer();
-                    if peer.id() == pid {
-                        if let Ok(Some(pref)) = peer.to_ref().await {
-                            return Ok(pref);
-                        }
-                    }
-                }
-                if let Some(cached) = self.session.get_cached_peer_ref(pid) {
-                    return Ok(cached);
-                }
-                Err(format!(
-                    "未在当前账号对话列表中找到私有频道 {channel_id}，请确认账号已加入该频道"
-                ))
+                self.resolve_peer_ref_by_pid(client, pid).await
+            }
+            TgPeerTarget::DialogId(bot_api_id) => {
+                let pid = PeerId::from_bot_api_dialog_id(*bot_api_id)
+                    .ok_or_else(|| format!("非法的对话 ID: {bot_api_id}"))?;
+                self.resolve_peer_ref_by_pid(client, pid).await
             }
         }
     }
 
-    /// 执行或断点续传一个 Telegram 多线程分块下载任务（多 DC 池 + Takeout + BufferPool + 异步随机写）
+    async fn resolve_peer_ref_by_pid(
+        &self,
+        client: &Client,
+        pid: PeerId,
+    ) -> Result<PeerRef, String> {
+        if pid.kind() == PeerKind::Chat {
+            return Ok(pid.to_ambient_ref());
+        }
+        if let Some(cached) = self.session.get_cached_peer_ref(pid) {
+            return Ok(cached);
+        }
+        if let Ok(me) = client.get_me().await {
+            if me.id() == pid {
+                return Ok(PeerId::self_user().to_ambient_ref());
+            }
+        }
+        // 缓存未命中时扫描账号会话列表预热 access_hash（支持所有私有/防转发频道、群组与私聊）
+        let mut dialogs = client.iter_dialogs();
+        while let Some(dialog) = dialogs
+            .next()
+            .await
+            .map_err(|e| format!("加载对话列表失败: {e}"))?
+        {
+            let peer = dialog.peer();
+            if peer.id() == pid {
+                if let Ok(Some(pref)) = peer.to_ref().await {
+                    return Ok(pref);
+                }
+                return Ok(dialog.peer_ref());
+            }
+        }
+        if let Some(cached) = self.session.get_cached_peer_ref(pid) {
+            return Ok(cached);
+        }
+        Err(format!(
+            "未在当前账号对话列表中找到目标对话 {}，请确认账号已加入该频道或群组",
+            pid.bot_api_dialog_id_unchecked()
+        ))
+    }
+
+    /// 执行或断点续传一个 Telegram 多线程分块下载任务（并发队列控制 + 多 DC 池 + Takeout + BufferPool + 异步随机写）
     pub async fn run_task(
         &self,
         task_id: String,
@@ -1030,6 +1805,20 @@ impl TgEngine {
         tasks: Arc<Mutex<HashMap<String, DownloadTask>>>,
         cancel: CancellationToken,
     ) {
+        // 批量入队时通过并发信号量平滑排队（默认最多 3 个文件同时并发多 DC 拉取），防止瞬时 FLOOD_WAIT
+        let _permit = tokio::select! {
+            _ = cancel.cancelled() => {
+                self.mark_status(&tasks, &task_id, TaskStatus::Paused, None);
+                return;
+            }
+            res = self.download_semaphore.clone().acquire_owned() => {
+                match res {
+                    Ok(p) => p,
+                    Err(_) => return,
+                }
+            }
+        };
+
         let task = {
             let guard = tasks.lock().unwrap();
             match guard.get(&task_id) {
@@ -1531,6 +2320,79 @@ impl TgEngine {
     }
 }
 
+fn describe_peer(peer: &Peer) -> (String, String, Option<String>, bool) {
+    match peer {
+        Peer::User(u) => {
+            if u.is_self() {
+                (
+                    "saved".to_string(),
+                    "收藏夹 (Saved Messages)".to_string(),
+                    u.username().map(|s| s.to_string()),
+                    false,
+                )
+            } else {
+                let kind = if u.is_bot() { "bot" } else { "user" };
+                let name = u.full_name();
+                let title = if name.trim().is_empty() {
+                    u.username()
+                        .map(|s| format!("@{s}"))
+                        .unwrap_or_else(|| format!("用户 {}", u.id().bare_id_unchecked()))
+                } else {
+                    name
+                };
+                (
+                    kind.to_string(),
+                    title,
+                    u.username().map(|s| s.to_string()),
+                    u.restricted(),
+                )
+            }
+        }
+        Peer::Group(g) => {
+            let kind = if g.is_megagroup() {
+                "supergroup"
+            } else {
+                "group"
+            };
+            let restricted = match &g.raw {
+                tl::enums::Chat::Chat(c) => c.noforwards,
+                tl::enums::Chat::Channel(c) => c.noforwards,
+                _ => false,
+            };
+            let title = g
+                .title()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("群组 {}", g.id().bare_id_unchecked()));
+            (
+                kind.to_string(),
+                title,
+                g.username().map(|s| s.to_string()),
+                restricted,
+            )
+        }
+        Peer::Channel(c) => {
+            let kind = if c.raw.megagroup {
+                "supergroup"
+            } else {
+                "channel"
+            };
+            (
+                kind.to_string(),
+                c.title().to_string(),
+                c.username().map(|s| s.to_string()),
+                c.raw.noforwards,
+            )
+        }
+        Peer::Community(_) => (
+            "channel".to_string(),
+            peer.name().unwrap_or("社区").to_string(),
+            peer.username().map(|s| s.to_string()),
+            false,
+        ),
+    }
+}
+
 fn extract_media_from_message(
     peer: &TgPeerTarget,
     peer_ref: PeerRef,
@@ -1541,34 +2403,13 @@ fn extract_media_from_message(
     let location = media.to_raw_input_location()?;
     let total_size = media.size().unwrap_or(0) as u64;
     let dc_id = media.dc_id().unwrap_or(home_dc);
-
-    let filename = match &media {
-        Media::Document(doc) => {
-            if let Some(name) = doc.name() {
-                if !name.trim().is_empty() {
-                    sanitize_filename(name)
-                } else {
-                    fallback_doc_name(msg.id(), doc.mime_type())
-                }
-            } else {
-                fallback_doc_name(msg.id(), doc.mime_type())
-            }
-        }
-        Media::Photo(_) => format!("tg_photo_{}.jpg", msg.id()),
-        Media::Sticker(st) => {
-            let ext = match st.document.mime_type() {
-                Some("video/webm") => "webm",
-                Some("application/x-tgsticker") => "tgs",
-                _ => "webp",
-            };
-            format!("tg_sticker_{}.{ext}", msg.id())
-        }
-        _ => format!("tg_media_{}.bin", msg.id()),
-    };
+    let filename = infer_media_filename(&media, msg.id());
 
     let canonical_url = match peer {
         TgPeerTarget::Username(u) => format!("https://t.me/{u}/{}", msg.id()),
         TgPeerTarget::PrivateChannel(cid) => format!("https://t.me/c/{cid}/{}", msg.id()),
+        TgPeerTarget::DialogId(id) => format!("tg://peer/{id}/{}", msg.id()),
+        TgPeerTarget::SelfUser => format!("tg://peer/me/{}", msg.id()),
     };
 
     Some(ResolvedTgMedia {
@@ -1579,6 +2420,238 @@ fn extract_media_from_message(
         total_size,
         dc_id,
         location,
+    })
+}
+
+fn infer_media_filename(media: &Media, msg_id: i32) -> String {
+    match media {
+        Media::Document(doc) => {
+            if let Some(name) = doc.name() {
+                if !name.trim().is_empty() {
+                    sanitize_filename(name)
+                } else {
+                    fallback_doc_name(msg_id, doc.mime_type())
+                }
+            } else {
+                fallback_doc_name(msg_id, doc.mime_type())
+            }
+        }
+        Media::Photo(_) => format!("tg_photo_{msg_id}.jpg"),
+        Media::Sticker(st) => {
+            let ext = match st.document.mime_type() {
+                Some("video/webm") => "webm",
+                Some("application/x-tgsticker") => "tgs",
+                _ => "webp",
+            };
+            format!("tg_sticker_{msg_id}.{ext}")
+        }
+        _ => format!("tg_media_{msg_id}.bin"),
+    }
+}
+
+fn classify_media_kind(media: &Media) -> Option<(&'static str, Option<String>)> {
+    match media {
+        Media::Photo(_) => Some(("photo", Some("image/jpeg".to_string()))),
+        Media::Sticker(st) => Some(("sticker", st.document.mime_type().map(|s| s.to_string()))),
+        Media::Document(doc) => {
+            let mime_raw = doc.mime_type().map(|s| s.to_string());
+            let mime = mime_raw.as_deref().unwrap_or("").to_ascii_lowercase();
+            let kind = if mime.starts_with("video/")
+                || (doc.resolution().is_some() && doc.duration().is_some())
+            {
+                "video"
+            } else if mime == "audio/ogg"
+                && doc.audio_title().is_none()
+                && doc.performer().is_none()
+            {
+                "voice"
+            } else if mime.starts_with("audio/")
+                || doc.audio_title().is_some()
+                || doc.performer().is_some()
+            {
+                "audio"
+            } else {
+                "document"
+            };
+            Some((kind, mime_raw))
+        }
+        _ => None,
+    }
+}
+
+fn extract_scanned_media(
+    msg: &Message,
+    pid: PeerId,
+    bot_api_id: i64,
+    bare_id: i64,
+    username: Option<&str>,
+    peer_restricted: bool,
+    home_dc: i32,
+) -> Option<TelegramScannedMedia> {
+    let media = msg.media()?;
+    media.to_raw_input_location()?;
+    let (media_type, mime_type) = classify_media_kind(&media)?;
+    let filename = infer_media_filename(&media, msg.id());
+    let ext = Path::new(&filename)
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let size = media.size().unwrap_or(0) as u64;
+    let dc_id = media.dc_id().unwrap_or(home_dc);
+    let msg_noforwards = match &msg.raw {
+        tl::enums::Message::Message(m) => m.noforwards,
+        _ => false,
+    };
+
+    let canonical_url = if let Some(u) = username.filter(|s| !s.is_empty()) {
+        format!("https://t.me/{u}/{}", msg.id())
+    } else if pid.kind() == PeerKind::Channel {
+        format!("https://t.me/c/{bare_id}/{}", msg.id())
+    } else {
+        format!("tg://peer/{bot_api_id}/{}", msg.id())
+    };
+
+    Some(TelegramScannedMedia {
+        canonical_url,
+        peer_id: bot_api_id,
+        msg_id: msg.id(),
+        date: msg.date().as_second(),
+        media_type: media_type.to_string(),
+        filename,
+        ext,
+        mime_type,
+        size,
+        dc_id,
+        caption: msg.text().to_string(),
+        grouped_id: msg.grouped_id(),
+        restricted: peer_restricted || msg_noforwards,
+    })
+}
+
+/// 纯函数：按类型、扩展名、文件名/正文关键词、体积区间与时间区间过滤扫描媒体
+pub fn matches_scan_filter(item: &TelegramScannedMedia, filter: &TelegramScanFilter) -> bool {
+    if !filter.media_types.is_empty()
+        && !filter
+            .media_types
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(&item.media_type))
+    {
+        return false;
+    }
+
+    if !filter.extensions.is_empty() {
+        let item_ext = item.ext.trim_start_matches('.').to_ascii_lowercase();
+        let matched = filter
+            .extensions
+            .iter()
+            .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
+            .filter(|e| !e.is_empty())
+            .any(|e| e == item_ext);
+        if !matched {
+            return false;
+        }
+    }
+
+    if let Some(min_sz) = filter.min_size_bytes {
+        if item.size < min_sz {
+            return false;
+        }
+    }
+    if let Some(max_sz) = filter.max_size_bytes {
+        if max_sz > 0 && item.size > max_sz {
+            return false;
+        }
+    }
+
+    if let Some(df) = filter.date_from {
+        if item.date < df {
+            return false;
+        }
+    }
+    if let Some(dt) = filter.date_to {
+        if item.date > dt {
+            return false;
+        }
+    }
+
+    if let Some(kw) = filter.keyword.as_deref() {
+        let kw_lower = kw.trim().to_ascii_lowercase();
+        if !kw_lower.is_empty() {
+            let in_name = item.filename.to_ascii_lowercase().contains(&kw_lower);
+            let in_cap = item.caption.to_ascii_lowercase().contains(&kw_lower);
+            if !in_name && !in_cap {
+                return false;
+            }
+        }
+    }
+
+    true
+}
+
+/// 批量导出扫描结果到本地文件：支持 `json`、`tdl_json`（兼容 tdl 导出结构）与 `links`（纯链接清单）
+pub fn export_scanned_media(
+    items: &[TelegramScannedMedia],
+    peer_id: i64,
+    format: &str,
+    dest_path: &Path,
+) -> Result<TelegramExportResult, String> {
+    if let Some(parent) = dest_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建导出目录失败: {e}"))?;
+    }
+
+    let fmt_norm = format.trim().to_ascii_lowercase();
+    let content = match fmt_norm.as_str() {
+        "links" | "txt" => items
+            .iter()
+            .map(|i| i.canonical_url.as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        "tdl_json" => {
+            let messages: Vec<serde_json::Value> = items
+                .iter()
+                .map(|i| {
+                    serde_json::json!({
+                        "id": i.msg_id,
+                        "type": "message",
+                        "file": i.filename,
+                        "date": i.date,
+                        "text": i.caption,
+                        "size": i.size,
+                        "mediaType": i.media_type,
+                        "url": i.canonical_url,
+                    })
+                })
+                .collect();
+            let payload = serde_json::json!({
+                "id": peer_id,
+                "messages": messages,
+            });
+            serde_json::to_string_pretty(&payload)
+                .map_err(|e| format!("序列化 tdl JSON 失败: {e}"))?
+        }
+        _ => {
+            let payload = serde_json::json!({
+                "exportedAt": chrono::Utc::now().to_rfc3339(),
+                "peerId": peer_id,
+                "count": items.len(),
+                "items": items,
+            });
+            serde_json::to_string_pretty(&payload)
+                .map_err(|e| format!("序列化 JSON 失败: {e}"))?
+        }
+    };
+
+    std::fs::write(dest_path, content).map_err(|e| format!("写入导出文件失败: {e}"))?;
+
+    Ok(TelegramExportResult {
+        file_path: dest_path.to_string_lossy().to_string(),
+        format: if fmt_norm.is_empty() {
+            "json".to_string()
+        } else {
+            fmt_norm
+        },
+        count: items.len(),
     })
 }
 
@@ -1620,10 +2693,12 @@ mod tests {
             https://t.me/s/rustlang/45 \
             https://t.me/c/1987654321/99 \
             https://t.me/c/1987654321/12/200-202 \
-            t.me/my_forum/8/77";
+            t.me/my_forum/8/77 \
+            tg://peer/-1001234567890/55 \
+            tg://peer/me/9";
 
         let links = parse_tg_links(input);
-        assert_eq!(links.len(), 7);
+        assert_eq!(links.len(), 9);
         assert_eq!(links[0].peer, TgPeerTarget::Username("durov".into()));
         assert_eq!(links[0].message_id, 123);
         assert_eq!(links[1].peer, TgPeerTarget::Username("rustlang".into()));
@@ -1635,6 +2710,107 @@ mod tests {
         assert_eq!(links[5].message_id, 202);
         assert_eq!(links[6].peer, TgPeerTarget::Username("my_forum".into()));
         assert_eq!(links[6].message_id, 77);
+        assert_eq!(links[7].peer, TgPeerTarget::DialogId(-1001234567890));
+        assert_eq!(links[7].message_id, 55);
+        assert_eq!(links[8].peer, TgPeerTarget::SelfUser);
+        assert_eq!(links[8].message_id, 9);
+    }
+
+    #[test]
+    fn test_parse_peer_spec_variants() {
+        assert_eq!(parse_peer_spec("me").unwrap(), TgPeerTarget::SelfUser);
+        assert_eq!(parse_peer_spec("收藏夹").unwrap(), TgPeerTarget::SelfUser);
+        assert_eq!(
+            parse_peer_spec("@rustlang").unwrap(),
+            TgPeerTarget::Username("rustlang".into())
+        );
+        assert_eq!(
+            parse_peer_spec("https://t.me/c/1987654321/55").unwrap(),
+            TgPeerTarget::PrivateChannel(1987654321)
+        );
+        assert_eq!(
+            parse_peer_spec("-1001987654321").unwrap(),
+            TgPeerTarget::DialogId(-1001987654321)
+        );
+    }
+
+    #[test]
+    fn test_matches_scan_filter_dimensions() {
+        let item = TelegramScannedMedia {
+            canonical_url: "https://t.me/demo/42".into(),
+            peer_id: -100123456,
+            msg_id: 42,
+            date: 1_700_000_000,
+            media_type: "video".into(),
+            filename: "4K_Trailer_Final.mkv".into(),
+            ext: "mkv".into(),
+            mime_type: Some("video/x-matroska".into()),
+            size: 120 * 1024 * 1024,
+            dc_id: 2,
+            caption: "Official release sample".into(),
+            grouped_id: None,
+            restricted: true,
+        };
+
+        let mut f = TelegramScanFilter::default();
+        assert!(matches_scan_filter(&item, &f));
+
+        f.media_types = vec!["video".into()];
+        f.extensions = vec![".MKV".into(), "mp4".into()];
+        f.keyword = Some("trailer".into());
+        f.min_size_bytes = Some(50 * 1024 * 1024);
+        f.max_size_bytes = Some(500 * 1024 * 1024);
+        f.date_from = Some(1_699_000_000);
+        f.date_to = Some(1_701_000_000);
+        assert!(matches_scan_filter(&item, &f));
+
+        f.media_types = vec!["photo".into()];
+        assert!(!matches_scan_filter(&item, &f));
+    }
+
+    #[test]
+    fn test_export_scanned_media_all_formats() {
+        let dir = tempfile::tempdir().unwrap();
+        let items = vec![TelegramScannedMedia {
+            canonical_url: "https://t.me/c/123456/88".into(),
+            peer_id: -100123456,
+            msg_id: 88,
+            date: 1_700_000_123,
+            media_type: "document".into(),
+            filename: "archive.zip".into(),
+            ext: "zip".into(),
+            mime_type: Some("application/zip".into()),
+            size: 1024,
+            dc_id: 5,
+            caption: "backup".into(),
+            grouped_id: None,
+            restricted: false,
+        }];
+
+        let p_links = dir.path().join("links.txt");
+        let r1 = export_scanned_media(&items, -100123456, "links", &p_links).unwrap();
+        assert_eq!(r1.count, 1);
+        assert_eq!(
+            std::fs::read_to_string(&p_links).unwrap().trim(),
+            "https://t.me/c/123456/88"
+        );
+
+        let p_tdl = dir.path().join("tdl.json");
+        let r2 = export_scanned_media(&items, -100123456, "tdl_json", &p_tdl).unwrap();
+        assert_eq!(r2.count, 1);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&p_tdl).unwrap()).unwrap();
+        assert_eq!(parsed["id"], -100123456);
+        assert_eq!(parsed["messages"][0]["id"], 88);
+        assert_eq!(parsed["messages"][0]["file"], "archive.zip");
+
+        let p_json = dir.path().join("full.json");
+        let r3 = export_scanned_media(&items, -100123456, "json", &p_json).unwrap();
+        assert_eq!(r3.count, 1);
+        let parsed_full: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&p_json).unwrap()).unwrap();
+        assert_eq!(parsed_full["count"], 1);
+        assert_eq!(parsed_full["items"][0]["filename"], "archive.zip");
     }
 
     #[test]

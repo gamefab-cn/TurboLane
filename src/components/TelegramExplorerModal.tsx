@@ -1,0 +1,1091 @@
+import React, { useEffect, useMemo, useState } from "react";
+import { save as saveDialog, open as openDialog } from "@tauri-apps/plugin-dialog";
+import {
+  Bookmark,
+  Check,
+  Download,
+  FileArchive,
+  FileDown,
+  FileText,
+  Film,
+  Filter,
+  FolderOpen,
+  Forward,
+  Image as ImageIcon,
+  Loader2,
+  Lock,
+  Mic,
+  Music,
+  RefreshCw,
+  Search,
+  Send,
+  Settings,
+  User,
+  Users,
+  X,
+} from "lucide-react";
+import { api, isTauriRuntime } from "../api/tauri";
+import type {
+  AppSettings,
+  TelegramDialogItem,
+  TelegramForwardResult,
+  TelegramScannedMedia,
+  TelegramScanResult,
+  TelegramStatus,
+} from "../types/download";
+import { formatBytes } from "../utils/format";
+
+interface TelegramExplorerModalProps {
+  settings: AppSettings;
+  status: TelegramStatus;
+  onOpenAccountSettings: () => void;
+  onTasksCreated: (count: number, firstTaskId?: string) => void;
+  onNotify: (msg: string) => void;
+  onClose: () => void;
+}
+
+const MEDIA_TYPE_OPTIONS: { id: string; label: string }[] = [
+  { id: "video", label: "视频" },
+  { id: "photo", label: "图片" },
+  { id: "document", label: "文档/压缩包" },
+  { id: "audio", label: "音频" },
+  { id: "voice", label: "语音" },
+];
+
+function formatUnixDate(ts: number): string {
+  if (!ts) return "--";
+  const d = new Date(ts * 1000);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  return `${y}-${m}-${day} ${hh}:${mm}`;
+}
+
+function renderDialogIcon(kind: TelegramDialogItem["dialogKind"]) {
+  switch (kind) {
+    case "saved":
+      return <Bookmark className="w-4 h-4 text-amber-400 shrink-0" />;
+    case "channel":
+      return <Send className="w-4 h-4 text-sky-400 shrink-0" />;
+    case "supergroup":
+    case "group":
+      return <Users className="w-4 h-4 text-indigo-400 shrink-0" />;
+    default:
+      return <User className="w-4 h-4 text-emerald-400 shrink-0" />;
+  }
+}
+
+function renderMediaIcon(mediaType: TelegramScannedMedia["mediaType"]) {
+  switch (mediaType) {
+    case "video":
+      return <Film className="w-3.5 h-3.5 text-sky-400 shrink-0" />;
+    case "photo":
+      return <ImageIcon className="w-3.5 h-3.5 text-emerald-400 shrink-0" />;
+    case "audio":
+      return <Music className="w-3.5 h-3.5 text-purple-400 shrink-0" />;
+    case "voice":
+      return <Mic className="w-3.5 h-3.5 text-amber-400 shrink-0" />;
+    default:
+      return <FileArchive className="w-3.5 h-3.5 text-blue-400 shrink-0" />;
+  }
+}
+
+export const TelegramExplorerModal: React.FC<TelegramExplorerModalProps> = ({
+  settings,
+  status,
+  onOpenAccountSettings,
+  onTasksCreated,
+  onNotify,
+  onClose,
+}) => {
+  const inTauri = isTauriRuntime();
+
+  // 左侧对话列表状态
+  const [dialogs, setDialogs] = useState<TelegramDialogItem[]>([]);
+  const [loadingDialogs, setLoadingDialogs] = useState(false);
+  const [dialogSearch, setDialogSearch] = useState("");
+  const [dialogTab, setDialogTab] = useState<"all" | "channel" | "group" | "user">("all");
+  const [selectedDialog, setSelectedDialog] = useState<TelegramDialogItem | null>(null);
+  const [manualChatInput, setManualChatInput] = useState("");
+
+  // 右侧扫描与过滤条件
+  const [selectedTypes, setSelectedTypes] = useState<Set<string>>(new Set());
+  const [keyword, setKeyword] = useState("");
+  const [extInput, setExtInput] = useState("");
+  const [minSizeMb, setMinSizeMb] = useState("");
+  const [maxSizeMb, setMaxSizeMb] = useState("");
+  const [dateFrom, setDateFrom] = useState("");
+  const [dateTo, setDateTo] = useState("");
+
+  // 扫描结果与勾选状态
+  const [scanResult, setScanResult] = useState<TelegramScanResult | null>(null);
+  const [items, setItems] = useState<TelegramScannedMedia[]>([]);
+  const [checkedUrls, setCheckedUrls] = useState<Set<string>>(new Set());
+  const [scanning, setScanning] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+
+  // 下载与导出设置
+  const [saveDir, setSaveDir] = useState(settings.downloadDir);
+  const [exportFormat, setExportFormat] = useState<"tdl_json" | "json" | "links">("tdl_json");
+  const [enqueueing, setEnqueueing] = useState(false);
+  const [exporting, setExporting] = useState(false);
+
+  // 转发工具面板状态
+  const [showForwardPanel, setShowForwardPanel] = useState(false);
+  const [forwardTarget, setForwardTarget] = useState("me");
+  const [forwardCustomTarget, setForwardCustomTarget] = useState("");
+  const [forwardMode, setForwardMode] = useState<"auto" | "direct" | "clone" | "reupload">("auto");
+  const [dropAuthor, setDropAuthor] = useState(false);
+  const [dropCaption, setDropCaption] = useState(false);
+  const [forwarding, setForwarding] = useState(false);
+  const [forwardReport, setForwardReport] = useState<TelegramForwardResult | null>(null);
+
+  const [error, setError] = useState<string | null>(null);
+
+  const loadDialogs = async () => {
+    if (!inTauri || !status.authorized) return;
+    setLoadingDialogs(true);
+    setError(null);
+    try {
+      const list = await api.tgListDialogs(250);
+      setDialogs(list);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setLoadingDialogs(false);
+    }
+  };
+
+  useEffect(() => {
+    if (status.authorized && inTauri) {
+      loadDialogs();
+    }
+  }, [status.authorized, inTauri]);
+
+  const filteredDialogs = useMemo(() => {
+    const q = dialogSearch.trim().toLowerCase();
+    return dialogs.filter((d) => {
+      if (dialogTab === "channel" && d.dialogKind !== "channel") return false;
+      if (
+        dialogTab === "group" &&
+        d.dialogKind !== "group" &&
+        d.dialogKind !== "supergroup"
+      ) {
+        return false;
+      }
+      if (
+        dialogTab === "user" &&
+        d.dialogKind !== "user" &&
+        d.dialogKind !== "bot" &&
+        d.dialogKind !== "saved"
+      ) {
+        return false;
+      }
+      if (q) {
+        const hay = `${d.title} ${d.username || ""} ${d.peerId}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [dialogs, dialogSearch, dialogTab]);
+
+  const buildFilterPayload = (
+    overridePeerId?: number | null,
+    overrideChatInput?: string | null,
+    offsetId?: number | null
+  ) => {
+    const exts = extInput
+      .split(/[,，\s]+/)
+      .map((s) => s.trim().replace(/^\./, ""))
+      .filter(Boolean);
+    const minBytes = minSizeMb.trim()
+      ? Math.max(0, Math.round(Number(minSizeMb) * 1024 * 1024))
+      : null;
+    const maxBytes = maxSizeMb.trim()
+      ? Math.max(0, Math.round(Number(maxSizeMb) * 1024 * 1024))
+      : null;
+    const df = dateFrom ? Math.floor(new Date(`${dateFrom}T00:00:00`).getTime() / 1000) : null;
+    const dt = dateTo ? Math.floor(new Date(`${dateTo}T23:59:59`).getTime() / 1000) : null;
+
+    return {
+      peerId: overridePeerId ?? selectedDialog?.peerId ?? null,
+      chatInput:
+        overrideChatInput !== undefined
+          ? overrideChatInput
+          : selectedDialog
+          ? null
+          : manualChatInput.trim() || null,
+      mediaTypes: Array.from(selectedTypes),
+      keyword: keyword.trim() || null,
+      extensions: exts,
+      minSizeBytes: Number.isFinite(minBytes as number) ? minBytes : null,
+      maxSizeBytes: Number.isFinite(maxBytes as number) ? maxBytes : null,
+      dateFrom: Number.isFinite(df as number) ? df : null,
+      dateTo: Number.isFinite(dt as number) ? dt : null,
+      limit: 60,
+      offsetId: offsetId ?? null,
+    };
+  };
+
+  const runScan = async (
+    opts?: {
+      peerId?: number | null;
+      chatInput?: string | null;
+      append?: boolean;
+      offsetId?: number | null;
+    }
+  ) => {
+    if (!inTauri) {
+      setError("浏览器预览模式无法直连 MTProto，请在桌面端使用");
+      return;
+    }
+    const append = Boolean(opts?.append);
+    if (append) setLoadingMore(true);
+    else setScanning(true);
+    setError(null);
+    setForwardReport(null);
+
+    try {
+      const payload = buildFilterPayload(opts?.peerId, opts?.chatInput, opts?.offsetId);
+      const res = await api.tgScanChatMedia(payload);
+      setScanResult(res);
+      if (append) {
+        setItems((prev) => {
+          const seen = new Set(prev.map((i) => i.canonicalUrl));
+          const merged = [...prev];
+          for (const it of res.items) {
+            if (!seen.has(it.canonicalUrl)) {
+              seen.add(it.canonicalUrl);
+              merged.push(it);
+            }
+          }
+          return merged;
+        });
+      } else {
+        setItems(res.items);
+        setCheckedUrls(new Set());
+      }
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setScanning(false);
+      setLoadingMore(false);
+    }
+  };
+
+  const handleSelectDialog = (d: TelegramDialogItem) => {
+    setSelectedDialog(d);
+    setManualChatInput("");
+    runScan({ peerId: d.peerId, chatInput: null, append: false, offsetId: null });
+  };
+
+  const handleManualScan = () => {
+    if (!manualChatInput.trim()) return;
+    setSelectedDialog(null);
+    runScan({ peerId: null, chatInput: manualChatInput.trim(), append: false, offsetId: null });
+  };
+
+  const toggleMediaType = (t: string) => {
+    setSelectedTypes((prev) => {
+      const next = new Set(prev);
+      if (next.has(t)) next.delete(t);
+      else next.add(t);
+      return next;
+    });
+  };
+
+  const toggleItemCheck = (url: string) => {
+    setCheckedUrls((prev) => {
+      const next = new Set(prev);
+      if (next.has(url)) next.delete(url);
+      else next.add(url);
+      return next;
+    });
+  };
+
+  const allChecked = items.length > 0 && items.every((i) => checkedUrls.has(i.canonicalUrl));
+  const toggleCheckAll = () => {
+    if (allChecked) setCheckedUrls(new Set());
+    else setCheckedUrls(new Set(items.map((i) => i.canonicalUrl)));
+  };
+
+  const selectedItems = useMemo(
+    () => items.filter((i) => checkedUrls.has(i.canonicalUrl)),
+    [items, checkedUrls]
+  );
+
+  const selectedTotalBytes = useMemo(
+    () => selectedItems.reduce((acc, i) => acc + i.size, 0),
+    [selectedItems]
+  );
+
+  const handlePickSaveDir = async () => {
+    if (!inTauri) return;
+    const dir = await openDialog({
+      directory: true,
+      multiple: false,
+      defaultPath: saveDir || undefined,
+    });
+    if (typeof dir === "string") setSaveDir(dir);
+  };
+
+  const handleBatchDownload = async (subset?: TelegramScannedMedia[]) => {
+    const targetItems = subset ?? (selectedItems.length > 0 ? selectedItems : items);
+    if (targetItems.length === 0) return;
+    setEnqueueing(true);
+    setError(null);
+    try {
+      const created = await api.tgEnqueueScannedItems({
+        items: targetItems,
+        saveDir: saveDir.trim() || undefined,
+        threads: settings.tgThreads || 4,
+      });
+      onTasksCreated(created.length, created[0]?.id);
+      onNotify(`已批量加入 ${created.length} 个 Telegram 多线程下载任务（自动并发排队防限流）`);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setEnqueueing(false);
+    }
+  };
+
+  const handleExport = async () => {
+    const targetItems = selectedItems.length > 0 ? selectedItems : items;
+    if (targetItems.length === 0 || !scanResult) return;
+    setExporting(true);
+    setError(null);
+    try {
+      const isTxt = exportFormat === "links";
+      let destPath: string | undefined;
+      if (inTauri) {
+        const picked = await saveDialog({
+          defaultPath: `${saveDir || settings.downloadDir}/tg_export_${Math.abs(
+            scanResult.peerId
+          )}.${isTxt ? "txt" : "json"}`,
+          filters: isTxt
+            ? [{ name: "链接清单文本", extensions: ["txt"] }]
+            : [{ name: "JSON 数据文件", extensions: ["json"] }],
+        });
+        if (!picked) {
+          setExporting(false);
+          return;
+        }
+        destPath = picked;
+      }
+      const res = await api.tgExportScannedMedia({
+        items: targetItems,
+        peerId: scanResult.peerId,
+        format: exportFormat,
+        destPath,
+      });
+      onNotify(`已导出 ${res.count} 条媒体清单至: ${res.filePath}`);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const handleForward = async () => {
+    if (!scanResult) return;
+    const targetItems = selectedItems.length > 0 ? selectedItems : [];
+    if (targetItems.length === 0) {
+      setError("请先在右侧列表中勾选需要转发的消息");
+      return;
+    }
+    const target =
+      forwardTarget === "__custom__" ? forwardCustomTarget.trim() : forwardTarget;
+    if (!target) {
+      setError("请选择目标对话或输入目标 @username / 频道 ID");
+      return;
+    }
+
+    setForwarding(true);
+    setError(null);
+    setForwardReport(null);
+    try {
+      const res = await api.tgForwardMessages({
+        sourcePeerId: scanResult.peerId,
+        messageIds: targetItems.map((i) => i.msgId),
+        targetPeer: target,
+        mode: forwardMode,
+        dropAuthor: dropAuthor || forwardMode === "clone",
+        dropCaption,
+      });
+      setForwardReport(res);
+      onNotify(
+        `转发完成：成功 ${res.succeeded}/${res.total}（直转 ${res.directCount}，重传 ${res.reuploadedCount}）`
+      );
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setForwarding(false);
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4"
+      onClick={onClose}
+    >
+      <div
+        className="w-full max-w-[1140px] h-[86vh] flex flex-col rounded-2xl bg-[#111723] border border-[#27344d] shadow-2xl overflow-hidden"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* 顶栏 */}
+        <div className="flex items-center justify-between px-5 py-3 border-b border-[#1f293d] bg-[#141c2b] shrink-0">
+          <div className="flex items-center gap-2.5">
+            <Send className="w-4 h-4 text-sky-400" />
+            <h2 className="text-[14.5px] font-semibold text-[#eef3fb]">
+              Telegram 频道浏览、过滤导出与跨频道转发
+            </h2>
+            {status.authorized && (
+              <span className="text-[11px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                {status.displayName || status.username || "已登录"} · DC{status.homeDc} · 池{" "}
+                {status.poolSize}
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onOpenAccountSettings}
+              className="px-2.5 py-1.5 rounded-lg bg-[#1a2438] hover:bg-[#23314c] border border-[#2c3c5a] text-[12px] text-[#cfe0fb] inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Settings className="w-3.5 h-3.5 text-sky-400" />
+              账号与代理
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              className="p-1.5 rounded-lg text-[#7f8fa9] hover:text-white hover:bg-[#1e283b] cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+
+        {!status.authorized ? (
+          <div className="flex-1 flex flex-col items-center justify-center gap-3 p-8 text-center">
+            <Send className="w-10 h-10 text-sky-400/80" />
+            <div className="text-[15px] font-semibold text-[#e6edf3]">
+              尚未登录 Telegram 账号
+            </div>
+            <div className="text-[12.5px] text-[#8d9cb5] max-w-[420px]">
+              登录后即可浏览全部已加入的公开/私有/受限频道、按文件类型/大小/扩展名/日期精准筛选媒体，并支持批量高速下载、导出清单或跨频道转发。
+            </div>
+            <button
+              type="button"
+              onClick={onOpenAccountSettings}
+              className="mt-2 px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-[13px] font-medium cursor-pointer"
+            >
+              前往配置代理并扫码登录
+            </button>
+          </div>
+        ) : (
+          <div className="flex-1 min-h-0 flex overflow-hidden">
+            {/* 左栏：对话列表 */}
+            <aside className="w-[290px] shrink-0 border-r border-[#1f293d] bg-[#101622] flex flex-col">
+              <div className="p-3 border-b border-[#1c2638] space-y-2">
+                <div className="flex items-center gap-1.5">
+                  <div className="relative flex-1">
+                    <Search className="w-3.5 h-3.5 text-[#6d7c96] absolute left-2.5 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={dialogSearch}
+                      onChange={(e) => setDialogSearch(e.target.value)}
+                      placeholder="搜索频道 / 群组 / 用户名..."
+                      className="w-full h-8 pl-8 pr-2.5 rounded-lg bg-[#151d2d] border border-[#243047] text-[12px] text-[#e6edf3] placeholder-[#6d7c96] focus:outline-none focus:border-sky-500"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={loadDialogs}
+                    disabled={loadingDialogs}
+                    title="刷新对话列表"
+                    className="h-8 w-8 rounded-lg bg-[#172033] hover:bg-[#1f2c46] border border-[#273552] flex items-center justify-center text-[#9fb2cf] cursor-pointer"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${loadingDialogs ? "animate-spin" : ""}`} />
+                  </button>
+                </div>
+
+                {/* 分类筛选 */}
+                <div className="grid grid-cols-4 gap-1 text-[11px]">
+                  {(
+                    [
+                      ["all", "全部"],
+                      ["channel", "频道"],
+                      ["group", "群组"],
+                      ["user", "私聊"],
+                    ] as const
+                  ).map(([id, label]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => setDialogTab(id)}
+                      className={`py-1 rounded-md font-medium cursor-pointer transition-colors ${
+                        dialogTab === id
+                          ? "bg-sky-500/20 text-sky-300 border border-sky-500/40"
+                          : "bg-[#151d2c] text-[#8392ac] border border-transparent hover:text-white"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+
+                {/* 手动输入任意公开频道 @username 或链接 */}
+                <div className="flex gap-1.5 pt-0.5">
+                  <input
+                    type="text"
+                    value={manualChatInput}
+                    onChange={(e) => setManualChatInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") handleManualScan();
+                    }}
+                    placeholder="直接输入 @频道 或 t.me/c/..."
+                    className="flex-1 h-7 px-2 rounded-md bg-[#0d121c] border border-[#233049] text-[11.5px] text-[#dce5f4] placeholder-[#5e6e8a] focus:outline-none focus:border-sky-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleManualScan}
+                    disabled={scanning || !manualChatInput.trim()}
+                    className="px-2.5 h-7 rounded-md bg-sky-600/80 hover:bg-sky-500 disabled:opacity-45 text-white text-[11.5px] font-medium cursor-pointer shrink-0"
+                  >
+                    定位
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex-1 overflow-y-auto divide-y divide-[#182132]">
+                {loadingDialogs && dialogs.length === 0 ? (
+                  <div className="p-6 flex items-center justify-center gap-2 text-[12px] text-[#7c8ba4]">
+                    <Loader2 className="w-4 h-4 animate-spin text-sky-400" />
+                    正在拉取对话列表...
+                  </div>
+                ) : filteredDialogs.length === 0 ? (
+                  <div className="p-6 text-center text-[12px] text-[#6d7c96]">
+                    未找到匹配的对话
+                  </div>
+                ) : (
+                  filteredDialogs.map((d) => {
+                    const active = selectedDialog?.peerId === d.peerId;
+                    return (
+                      <button
+                        key={d.peerId}
+                        type="button"
+                        onClick={() => handleSelectDialog(d)}
+                        className={`w-full text-left px-3 py-2.5 flex items-start gap-2.5 transition-colors cursor-pointer ${
+                          active
+                            ? "bg-[#1a263d] shadow-[inset_2px_0_0_#38bdf8]"
+                            : "hover:bg-[#151e2e]"
+                        }`}
+                      >
+                        <div className="mt-0.5">{renderDialogIcon(d.dialogKind)}</div>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center justify-between gap-1.5">
+                            <span className="text-[12.5px] font-medium text-[#e6edf3] truncate">
+                              {d.title}
+                            </span>
+                            {d.restricted && (
+                              <span
+                                title="禁止保存/转发的受限频道"
+                                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 text-[10px] shrink-0"
+                              >
+                                <Lock className="w-2.5 h-2.5" />
+                                受限
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center justify-between text-[11px] text-[#7585a0] mt-0.5">
+                            <span className="truncate">
+                              {d.username ? `@${d.username}` : `ID: ${d.peerId}`}
+                            </span>
+                            {d.unreadCount > 0 && (
+                              <span className="px-1.5 rounded-full bg-sky-500/20 text-sky-300 text-[10px] tabular-nums">
+                                {d.unreadCount}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </aside>
+
+            {/* 右栏：过滤栏 + 扫描结果列表 + 底部批量下载/导出/转发 */}
+            <div className="flex-1 min-w-0 flex flex-col bg-[#121825]">
+              {/* 多维过滤器 */}
+              <div className="p-3 border-b border-[#1f293d] bg-[#141b2a] space-y-2.5 shrink-0">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="inline-flex items-center gap-1 text-[11.5px] text-[#8fa1be] mr-1">
+                    <Filter className="w-3.5 h-3.5 text-sky-400" />
+                    类型:
+                  </span>
+                  {MEDIA_TYPE_OPTIONS.map((opt) => {
+                    const active = selectedTypes.has(opt.id);
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => toggleMediaType(opt.id)}
+                        className={`px-2 py-0.5 rounded-md text-[11.5px] border transition-colors cursor-pointer ${
+                          active
+                            ? "bg-sky-500/20 border-sky-500 text-sky-200 font-medium"
+                            : "bg-[#101622] border-[#25324a] text-[#8d9cb5] hover:text-white"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+
+                  <div className="flex-1" />
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedTypes(new Set());
+                      setKeyword("");
+                      setExtInput("");
+                      setMinSizeMb("");
+                      setMaxSizeMb("");
+                      setDateFrom("");
+                      setDateTo("");
+                    }}
+                    className="text-[11.5px] text-[#8392ac] hover:text-white px-2 py-0.5 cursor-pointer"
+                  >
+                    重置过滤
+                  </button>
+                  <button
+                    type="button"
+                    disabled={scanning || (!selectedDialog && !manualChatInput.trim())}
+                    onClick={() => runScan({ append: false, offsetId: null })}
+                    className="px-3 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-45 text-white text-[12px] font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {scanning ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Search className="w-3.5 h-3.5" />
+                    )}
+                    {scanning ? "扫描中..." : "按条件扫描"}
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-5 gap-2 text-[11.5px]">
+                  <input
+                    type="text"
+                    value={keyword}
+                    onChange={(e) => setKeyword(e.target.value)}
+                    placeholder="文件名/说明关键词"
+                    className="h-7 px-2.5 rounded-md bg-[#0e131e] border border-[#243047] text-[#e6edf3] placeholder-[#5e6e8a] focus:outline-none focus:border-sky-500"
+                  />
+                  <input
+                    type="text"
+                    value={extInput}
+                    onChange={(e) => setExtInput(e.target.value)}
+                    placeholder="扩展名如 mp4,mkv,zip"
+                    className="h-7 px-2.5 rounded-md bg-[#0e131e] border border-[#243047] text-[#e6edf3] placeholder-[#5e6e8a] focus:outline-none focus:border-sky-500"
+                  />
+                  <div className="flex items-center gap-1">
+                    <input
+                      type="number"
+                      min={0}
+                      value={minSizeMb}
+                      onChange={(e) => setMinSizeMb(e.target.value)}
+                      placeholder="最小 MB"
+                      className="w-full h-7 px-2 rounded-md bg-[#0e131e] border border-[#243047] text-[#e6edf3] placeholder-[#5e6e8a] focus:outline-none focus:border-sky-500"
+                    />
+                    <span className="text-[#5e6e8a]">-</span>
+                    <input
+                      type="number"
+                      min={0}
+                      value={maxSizeMb}
+                      onChange={(e) => setMaxSizeMb(e.target.value)}
+                      placeholder="最大 MB"
+                      className="w-full h-7 px-2 rounded-md bg-[#0e131e] border border-[#243047] text-[#e6edf3] placeholder-[#5e6e8a] focus:outline-none focus:border-sky-500"
+                    />
+                  </div>
+                  <input
+                    type="date"
+                    value={dateFrom}
+                    onChange={(e) => setDateFrom(e.target.value)}
+                    title="起始日期"
+                    className="h-7 px-2 rounded-md bg-[#0e131e] border border-[#243047] text-[#c5d0e3] focus:outline-none focus:border-sky-500"
+                  />
+                  <input
+                    type="date"
+                    value={dateTo}
+                    onChange={(e) => setDateTo(e.target.value)}
+                    title="截止日期"
+                    className="h-7 px-2 rounded-md bg-[#0e131e] border border-[#243047] text-[#c5d0e3] focus:outline-none focus:border-sky-500"
+                  />
+                </div>
+              </div>
+
+              {/* 扫描摘要条 */}
+              <div className="px-3.5 py-2 border-b border-[#1c2638] bg-[#131a28] flex items-center justify-between text-[12px] shrink-0">
+                <div className="flex items-center gap-2 min-w-0">
+                  <button
+                    type="button"
+                    onClick={toggleCheckAll}
+                    disabled={items.length === 0}
+                    className={`w-4 h-4 rounded flex items-center justify-center border cursor-pointer shrink-0 ${
+                      allChecked
+                        ? "bg-sky-500 border-sky-500 text-white"
+                        : "border-[#3a4761] bg-[#0e131e]"
+                    }`}
+                  >
+                    {allChecked && <Check className="w-3 h-3 stroke-[3]" />}
+                  </button>
+                  <span className="font-medium text-[#dce5f4] truncate">
+                    {scanResult ? scanResult.peerTitle : "请从左侧选择一个频道或对话"}
+                  </span>
+                  {scanResult?.restricted && (
+                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 text-[10.5px] shrink-0">
+                      <Lock className="w-3 h-3" />
+                      受限保护（支持直下 & 自动重传转发）
+                    </span>
+                  )}
+                </div>
+                <div className="text-[#8899b5] tabular-nums shrink-0">
+                  {scanResult
+                    ? `已匹配 ${items.length} 项（已扫 ${scanResult.scannedMessages} 条） · 已选 ${
+                        selectedItems.length
+                      } 项 (${formatBytes(selectedTotalBytes)})`
+                    : ""}
+                </div>
+              </div>
+
+              {error && (
+                <div className="mx-3 mt-2 px-3 py-2 rounded-lg bg-rose-500/15 border border-rose-500/35 text-rose-300 text-[12px] shrink-0">
+                  {error}
+                </div>
+              )}
+
+              {forwardReport && (
+                <div className="mx-3 mt-2 px-3 py-2 rounded-lg bg-emerald-500/15 border border-emerald-500/35 text-emerald-200 text-[12px] shrink-0 space-y-1">
+                  <div>
+                    转发报告：总计 {forwardReport.total} 条 · 成功 {forwardReport.succeeded} 条（直转{" "}
+                    {forwardReport.directCount}，重传 {forwardReport.reuploadedCount}）· 失败{" "}
+                    {forwardReport.failed} 条
+                  </div>
+                  {forwardReport.errors.length > 0 && (
+                    <div className="text-amber-300 text-[11px]">
+                      {forwardReport.errors.slice(0, 3).join("；")}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* 媒体条目滚动表格 */}
+              <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-[#1a2334]">
+                {scanning ? (
+                  <div className="h-full flex items-center justify-center gap-2 text-[13px] text-[#8fa1be]">
+                    <Loader2 className="w-4 h-4 animate-spin text-sky-400" />
+                    正在通过 MTProto 扫描频道媒体...
+                  </div>
+                ) : items.length === 0 ? (
+                  <div className="h-full flex flex-col items-center justify-center text-[12.5px] text-[#6d7c96] p-6 text-center">
+                    {scanResult
+                      ? "当前过滤条件下未扫描到媒体文件，可放宽过滤条件或点击「加载更早消息」"
+                      : "点击左侧任意频道/群组/收藏夹，或在左上角输入 @频道名 立即扫描可下载媒体"}
+                  </div>
+                ) : (
+                  <>
+                    {items.map((item) => {
+                      const checked = checkedUrls.has(item.canonicalUrl);
+                      return (
+                        <div
+                          key={item.canonicalUrl}
+                          onClick={() => toggleItemCheck(item.canonicalUrl)}
+                          className={`px-3.5 py-2.5 flex items-center gap-3 text-[12.5px] transition-colors cursor-pointer ${
+                            checked ? "bg-[#18243a]" : "hover:bg-[#161e2e]"
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              toggleItemCheck(item.canonicalUrl);
+                            }}
+                            className={`w-4 h-4 rounded flex items-center justify-center border shrink-0 cursor-pointer ${
+                              checked
+                                ? "bg-sky-500 border-sky-500 text-white"
+                                : "border-[#3a4761] bg-[#0e131e]"
+                            }`}
+                          >
+                            {checked && <Check className="w-3 h-3 stroke-[3]" />}
+                          </button>
+
+                          <div className="w-7 h-7 rounded-lg bg-[#192234] border border-[#26334c] flex items-center justify-center shrink-0">
+                            {renderMediaIcon(item.mediaType)}
+                          </div>
+
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-2">
+                              <span
+                                className="font-medium text-[#e6edf3] truncate"
+                                title={item.filename}
+                              >
+                                {item.filename}
+                              </span>
+                              <span className="text-[10px] uppercase px-1.5 py-0.5 rounded bg-[#1d273c] text-[#8fa6cc] shrink-0">
+                                {item.mediaType}
+                              </span>
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/10 text-sky-300 shrink-0">
+                                DC{item.dcId}
+                              </span>
+                              <span className="text-[10.5px] text-[#6d7c96] font-mono shrink-0">
+                                #{item.msgId}
+                              </span>
+                            </div>
+                            {item.caption && (
+                              <div
+                                className="text-[11px] text-[#7f8fa9] truncate mt-0.5"
+                                title={item.caption}
+                              >
+                                {item.caption}
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="text-right tabular-nums shrink-0 w-[86px]">
+                            <div className="text-[#cdd8ea] font-medium">
+                              {formatBytes(item.size)}
+                            </div>
+                            <div className="text-[10.5px] text-[#6f7f9a]">
+                              {formatUnixDate(item.date).slice(0, 10)}
+                            </div>
+                          </div>
+
+                          <button
+                            type="button"
+                            title="立即多线程下载此文件"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleBatchDownload([item]);
+                            }}
+                            className="p-1.5 rounded-lg bg-[#19253b] hover:bg-sky-600 text-[#9fb2cf] hover:text-white border border-[#293a59] transition-colors cursor-pointer shrink-0"
+                          >
+                            <Download className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      );
+                    })}
+
+                    {scanResult?.hasMore && scanResult.nextOffsetId && (
+                      <div className="p-3 flex justify-center">
+                        <button
+                          type="button"
+                          disabled={loadingMore}
+                          onClick={() =>
+                            runScan({
+                              peerId: scanResult.peerId,
+                              chatInput: null,
+                              append: true,
+                              offsetId: scanResult.nextOffsetId,
+                            })
+                          }
+                          className="px-4 py-1.5 rounded-lg bg-[#172235] hover:bg-[#1f2e47] border border-[#2a3b5a] text-[12px] text-[#cfe0fb] inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          {loadingMore && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                          {loadingMore ? "加载中..." : "加载更早消息"}
+                        </button>
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+
+              {/* 可折叠：跨频道 / 收藏夹转发面板 */}
+              {showForwardPanel && (
+                <div className="px-4 py-3 border-t border-[#22304a] bg-[#151e30] space-y-2.5 text-[12px] shrink-0">
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-2 font-medium text-[#e6edf3]">
+                      <Forward className="w-4 h-4 text-sky-400" />
+                      <span>跨频道 / 收藏夹批量转发（已选 {selectedItems.length} 条）</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setShowForwardPanel(false)}
+                      className="text-[#7f8fa9] hover:text-white cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-2.5">
+                    <div>
+                      <label className="block text-[11px] text-[#8fa1be] mb-1">目标对话</label>
+                      <select
+                        value={forwardTarget}
+                        onChange={(e) => setForwardTarget(e.target.value)}
+                        className="w-full h-8 px-2 rounded-lg bg-[#0f141f] border border-[#27344d] text-[#e6edf3] focus:outline-none focus:border-sky-500"
+                      >
+                        <option value="me">收藏夹 (Saved Messages)</option>
+                        {dialogs
+                          .filter((d) => d.dialogKind !== "saved")
+                          .map((d) => (
+                            <option key={d.peerId} value={String(d.peerId)}>
+                              {d.title} {d.username ? `(@${d.username})` : ""}
+                            </option>
+                          ))}
+                        <option value="__custom__">手动输入 @username / 频道 ID...</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] text-[#8fa1be] mb-1">转发模式</label>
+                      <select
+                        value={forwardMode}
+                        onChange={(e) =>
+                          setForwardMode(
+                            e.target.value as "auto" | "direct" | "clone" | "reupload"
+                          )
+                        }
+                        className="w-full h-8 px-2 rounded-lg bg-[#0f141f] border border-[#27344d] text-[#e6edf3] focus:outline-none focus:border-sky-500"
+                      >
+                        <option value="auto">智能自动（受限频道自动降级重传）</option>
+                        <option value="clone">克隆模式（隐藏转发来源）</option>
+                        <option value="direct">原样转发（保留来源引用）</option>
+                        <option value="reupload">强制下载重传（完全脱离原频道）</option>
+                      </select>
+                    </div>
+
+                    <div className="flex items-end gap-2">
+                      {forwardTarget === "__custom__" ? (
+                        <input
+                          type="text"
+                          value={forwardCustomTarget}
+                          onChange={(e) => setForwardCustomTarget(e.target.value)}
+                          placeholder="@target_channel 或 -100..."
+                          className="flex-1 h-8 px-2.5 rounded-lg bg-[#0f141f] border border-[#27344d] text-[#e6edf3] focus:outline-none focus:border-sky-500"
+                        />
+                      ) : (
+                        <div className="flex items-center gap-3 h-8 text-[#b9c6db]">
+                          <label className="flex items-center gap-1.5 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={dropAuthor || forwardMode === "clone"}
+                              onChange={(e) => setDropAuthor(e.target.checked)}
+                              className="accent-sky-500"
+                            />
+                            隐藏来源
+                          </label>
+                          <label className="flex items-center gap-1.5 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={dropCaption}
+                              onChange={(e) => setDropCaption(e.target.checked)}
+                              className="accent-sky-500"
+                            />
+                            去说明
+                          </label>
+                        </div>
+                      )}
+                      <button
+                        type="button"
+                        disabled={forwarding || selectedItems.length === 0}
+                        onClick={handleForward}
+                        className="h-8 px-3.5 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-45 text-white font-medium inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+                      >
+                        {forwarding ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Forward className="w-3.5 h-3.5" />
+                        )}
+                        {forwarding ? "转发中..." : "开始转发"}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* 底部主操作栏：保存路径 + 批量下载 + 导出 + 转发 */}
+              <div className="px-4 py-3 border-t border-[#1f293d] bg-[#141c2b] flex flex-wrap items-center justify-between gap-2.5 shrink-0">
+                <div className="flex items-center gap-1.5 min-w-0 max-w-[280px]">
+                  <button
+                    type="button"
+                    onClick={handlePickSaveDir}
+                    title={`保存目录: ${saveDir}`}
+                    className="h-8 px-2.5 rounded-lg bg-[#182235] hover:bg-[#202e47] border border-[#2a3854] text-[11.5px] text-[#c5d0e3] inline-flex items-center gap-1.5 truncate cursor-pointer"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                    <span className="truncate">{saveDir || "默认目录"}</span>
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  {/* 导出格式与按钮 */}
+                  <div className="inline-flex items-center rounded-lg border border-[#27344d] bg-[#0f141f] overflow-hidden">
+                    <select
+                      value={exportFormat}
+                      onChange={(e) =>
+                        setExportFormat(e.target.value as "tdl_json" | "json" | "links")
+                      }
+                      className="h-8 px-2 bg-transparent text-[11.5px] text-[#c5d0e3] focus:outline-none"
+                    >
+                      <option value="tdl_json">tdl 兼容 JSON</option>
+                      <option value="json">完整元数据 JSON</option>
+                      <option value="links">纯链接清单 (.txt)</option>
+                    </select>
+                    <button
+                      type="button"
+                      disabled={exporting || items.length === 0}
+                      onClick={handleExport}
+                      className="h-8 px-2.5 bg-[#182235] hover:bg-[#22304a] disabled:opacity-45 border-l border-[#27344d] text-[12px] text-[#dce5f4] inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      {exporting ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <FileText className="w-3.5 h-3.5 text-sky-400" />
+                      )}
+                      导出
+                    </button>
+                  </div>
+
+                  {/* 转发开关 */}
+                  <button
+                    type="button"
+                    disabled={items.length === 0}
+                    onClick={() => setShowForwardPanel((v) => !v)}
+                    className={`h-8 px-3 rounded-lg border text-[12px] font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-45 ${
+                      showForwardPanel
+                        ? "bg-sky-500/20 border-sky-500 text-sky-200"
+                        : "bg-[#182235] hover:bg-[#212f48] border-[#2a3854] text-[#dce5f4]"
+                    }`}
+                  >
+                    <Forward className="w-3.5 h-3.5 text-sky-400" />
+                    转发
+                  </button>
+
+                  {/* 批量下载按钮 */}
+                  <button
+                    type="button"
+                    disabled={enqueueing || items.length === 0}
+                    onClick={() => handleBatchDownload()}
+                    className="h-8 px-4 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-45 text-white text-[12.5px] font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {enqueueing ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <FileDown className="w-3.5 h-3.5" />
+                    )}
+                    {selectedItems.length > 0
+                      ? `批量下载已选 (${selectedItems.length})`
+                      : `下载当前页全部 (${items.length})`}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};

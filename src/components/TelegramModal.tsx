@@ -19,6 +19,7 @@ interface TelegramModalProps {
   status: TelegramStatus;
   onSaveSettings: (next: AppSettings) => Promise<void>;
   onStatusUpdated: (next: TelegramStatus) => void;
+  onOpenExplorer?: () => void;
   onClose: () => void;
 }
 
@@ -27,6 +28,7 @@ export const TelegramModal: React.FC<TelegramModalProps> = ({
   status,
   onSaveSettings,
   onStatusUpdated,
+  onOpenExplorer,
   onClose,
 }) => {
   const inTauri = isTauriRuntime();
@@ -297,15 +299,27 @@ export const TelegramModal: React.FC<TelegramModalProps> = ({
             </div>
 
             {status.authorized && (
-              <button
-                type="button"
-                disabled={busy}
-                onClick={handleLogout}
-                className="px-3 py-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 text-[12px] inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
-              >
-                <LogOut className="w-3.5 h-3.5" />
-                退出登录
-              </button>
+              <div className="flex items-center gap-2 shrink-0">
+                {onOpenExplorer && (
+                  <button
+                    type="button"
+                    onClick={onOpenExplorer}
+                    className="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-[12px] font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    浏览频道与转发
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={handleLogout}
+                  className="px-3 py-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 text-[12px] inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  退出登录
+                </button>
+              </div>
             )}
           </div>
 

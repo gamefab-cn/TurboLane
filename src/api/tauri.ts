@@ -7,7 +7,14 @@ import type {
   MediaProbeResult,
   MediaToolchainStatus,
   TelegramAuthStepResult,
+  TelegramDialogItem,
+  TelegramExportResult,
+  TelegramForwardRequest,
+  TelegramForwardResult,
   TelegramQrLoginState,
+  TelegramScanFilter,
+  TelegramScanResult,
+  TelegramScannedMedia,
   TelegramStatus,
 } from "../types/download";
 
@@ -172,6 +179,46 @@ export const api = {
 
   tgLogout(): Promise<void> {
     return invoke<void>("tg_logout");
+  },
+
+  tgListDialogs(limit?: number): Promise<TelegramDialogItem[]> {
+    return invoke<TelegramDialogItem[]>("tg_list_dialogs", {
+      limit: limit ?? null,
+    });
+  },
+
+  tgScanChatMedia(filter: TelegramScanFilter): Promise<TelegramScanResult> {
+    return invoke<TelegramScanResult>("tg_scan_chat_media", { filter });
+  },
+
+  tgEnqueueScannedItems(params: {
+    items: TelegramScannedMedia[];
+    saveDir?: string;
+    threads?: number;
+  }): Promise<DownloadTask[]> {
+    return invoke<DownloadTask[]>("tg_enqueue_scanned_items", {
+      items: params.items,
+      saveDir: params.saveDir || null,
+      threads: params.threads ?? null,
+    });
+  },
+
+  tgExportScannedMedia(params: {
+    items: TelegramScannedMedia[];
+    peerId: number;
+    format: "json" | "tdl_json" | "links";
+    destPath?: string;
+  }): Promise<TelegramExportResult> {
+    return invoke<TelegramExportResult>("tg_export_scanned_media", {
+      items: params.items,
+      peerId: params.peerId,
+      format: params.format,
+      destPath: params.destPath || null,
+    });
+  },
+
+  tgForwardMessages(request: TelegramForwardRequest): Promise<TelegramForwardResult> {
+    return invoke<TelegramForwardResult>("tg_forward_messages", { request });
   },
 
   confirmBtFiles(params: {

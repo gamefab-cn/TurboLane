@@ -52,6 +52,7 @@ interface NewTaskModalProps {
   defaultTgThreads: number;
   tgAuthorized: boolean;
   onOpenTelegramLogin: () => void;
+  onOpenTelegramExplorer?: () => void;
   onClose: () => void;
   onSubmitHttp: (payload: {
     url: string;
@@ -97,6 +98,7 @@ export const NewTaskModal: React.FC<NewTaskModalProps> = ({
   defaultTgThreads,
   tgAuthorized,
   onOpenTelegramLogin,
+  onOpenTelegramExplorer,
   onClose,
   onSubmitHttp,
   onSubmitMedia,
@@ -614,9 +616,23 @@ export const NewTaskModal: React.FC<NewTaskModalProps> = ({
             )}
 
             <div>
-              <label className="block text-[#9fb0cc] mb-1">
-                Telegram 消息链接（支持公开、私有/受限频道、范围批量，每行一条）
-              </label>
+              <div className="flex items-center justify-between mb-1">
+                <label className="text-[#9fb0cc]">
+                  Telegram 消息链接（支持公开、私有/受限频道、范围批量，每行一条）
+                </label>
+                {tgAuthorized && onOpenTelegramExplorer && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenTelegramExplorer();
+                    }}
+                    className="text-[11.5px] text-sky-400 hover:text-sky-300 cursor-pointer shrink-0"
+                  >
+                    从频道浏览挑选 →
+                  </button>
+                )}
+              </div>
               <textarea
                 rows={3}
                 value={tgLinks}

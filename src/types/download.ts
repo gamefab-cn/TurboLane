@@ -173,6 +173,81 @@ export interface TelegramAuthStepResult {
   account: TelegramStatus | null;
 }
 
+export interface TelegramDialogItem {
+  peerId: number;
+  bareId: number;
+  dialogKind: "saved" | "channel" | "supergroup" | "group" | "user" | "bot";
+  title: string;
+  username: string | null;
+  unreadCount: number;
+  restricted: boolean;
+}
+
+export interface TelegramScanFilter {
+  peerId?: number | null;
+  chatInput?: string | null;
+  mediaTypes?: string[];
+  keyword?: string | null;
+  extensions?: string[];
+  minSizeBytes?: number | null;
+  maxSizeBytes?: number | null;
+  dateFrom?: number | null;
+  dateTo?: number | null;
+  limit?: number | null;
+  offsetId?: number | null;
+}
+
+export interface TelegramScannedMedia {
+  canonicalUrl: string;
+  peerId: number;
+  msgId: number;
+  date: number;
+  mediaType: "video" | "photo" | "audio" | "document" | "voice" | "sticker";
+  filename: string;
+  ext: string;
+  mimeType: string | null;
+  size: number;
+  dcId: number;
+  caption: string;
+  groupedId: number | null;
+  restricted: boolean;
+}
+
+export interface TelegramScanResult {
+  peerId: number;
+  peerTitle: string;
+  peerUsername: string | null;
+  restricted: boolean;
+  items: TelegramScannedMedia[];
+  scannedMessages: number;
+  nextOffsetId: number | null;
+  hasMore: boolean;
+}
+
+export interface TelegramExportResult {
+  filePath: string;
+  format: string;
+  count: number;
+}
+
+export interface TelegramForwardRequest {
+  sourcePeerId: number;
+  messageIds: number[];
+  targetPeer: string;
+  mode: "auto" | "direct" | "clone" | "reupload";
+  dropAuthor?: boolean;
+  dropCaption?: boolean;
+}
+
+export interface TelegramForwardResult {
+  total: number;
+  succeeded: number;
+  directCount: number;
+  reuploadedCount: number;
+  failed: number;
+  errors: string[];
+}
+
 export interface GlobalTelemetry {
   totalDownloadSpeed: number;
   totalUploadSpeed: number;

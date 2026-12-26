@@ -5,11 +5,13 @@ use crate::core::disk_io::{unique_path_if_needed, DiskIoEngine};
 use crate::core::http_engine::HttpEngine;
 use crate::core::media_engine::{detect_media_site, validate_format_selector, MediaEngine};
 use crate::core::rate_limiter::RateLimiter;
-use crate::core::tg_engine::{parse_tg_links, TgEngine};
+use crate::core::tg_engine::{export_scanned_media, parse_tg_links, TgEngine};
 use crate::core::{
     normalize_info_hash, resolve_safe_path, sanitize_filename, AppSettings, ChunkCellState,
     DownloadTask, GlobalTelemetry, MediaProbeResult, MediaToolchainStatus, TaskKind, TaskStatus,
-    TelegramAuthStepResult, TelegramQrLoginState, TelegramStatus,
+    TelegramAuthStepResult, TelegramDialogItem, TelegramExportResult, TelegramForwardRequest,
+    TelegramForwardResult, TelegramQrLoginState, TelegramScanFilter, TelegramScanResult,
+    TelegramScannedMedia, TelegramStatus,
 };
 use crate::db::Database;
 use base64::Engine as _;
@@ -883,6 +885,150 @@ impl AppState {
 
     pub async fn tg_logout(&self) -> Result<(), String> {
         self.tg_engine.logout().await
+    }
+
+    pub async fn tg_list_dialogs(
+        &self,
+        limit: Option<usize>,
+    ) -> Result<Vec<TelegramDialogItem>, String> {
+        let settings = self.get_settings();
+        self.tg_engine
+            .list_dialogs(&settings, limit.unwrap_or(200))
+            .await
+    }
+
+    pub async fn tg_scan_chat_media(
+        &self,
+        filter: TelegramScanFilter,
+    ) -> Result<TelegramScanResult, String> {
+        let settings = self.get_settings();
+        self.tg_engine.scan_chat_media(&settings, &filter).await
+    }
+
+    /// 将已扫描的 Telegram 媒体项直接批量入队（免重复拉取消息元数据，经并发信号量平滑排队下载）
+    pub async fn tg_enqueue_scanned_items(
+        self: &Arc<Self>,
+        items: Vec<TelegramScannedMedia>,
+        save_dir: Option<String>,
+        threads: Option<u32>,
+    ) -> Result<Vec<DownloadTask>, String> {
+        if items.is_empty() {
+            return Err("请至少勾选一个要下载的 Telegram 媒体文件".to_string());
+        }
+        let settings = self.get_settings();
+        let target_dir = PathBuf::from(
+            save_dir
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| settings.download_dir.clone()),
+        );
+        let thread_count = threads.unwrap_or(settings.tg_threads).clamp(1, 16);
+
+        let mut created = Vec::new();
+        let mut seen_urls = std::collections::HashSet::new();
+
+        for item in items {
+            if !seen_urls.insert(item.canonical_url.clone()) {
+                continue;
+            }
+            let safe_name = sanitize_filename(&item.filename);
+            let safe_path = resolve_safe_path(&target_dir, &safe_name)?;
+            let final_path = unique_path_if_needed(&safe_path);
+            let final_name = final_path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or(safe_name);
+
+            let now = chrono::Utc::now().timestamp();
+            let task_id = uuid::Uuid::new_v4().to_string();
+            let task = DownloadTask {
+                id: task_id.clone(),
+                kind: TaskKind::Telegram,
+                name: final_name,
+                url: item.canonical_url,
+                save_dir: target_dir.to_string_lossy().to_string(),
+                save_path: final_path.to_string_lossy().to_string(),
+                total_size: item.size,
+                downloaded_size: 0,
+                uploaded_size: 0,
+                download_speed: 0,
+                upload_speed: 0,
+                disk_write_speed: 0,
+                eta_seconds: None,
+                status: TaskStatus::Queued,
+                error_message: None,
+                threads: thread_count,
+                active_threads: 0,
+                supports_range: true,
+                etag: Some(format!("DC{}", item.dc_id)),
+                last_modified: None,
+                headers: HashMap::new(),
+                segments: Vec::new(),
+                chunk_map: vec![ChunkCellState::Pending; 100],
+                speed_history: Vec::new(),
+                buffered_bytes: 0,
+                info_hash: None,
+                is_private: item.restricted,
+                sequential: false,
+                peers: 0,
+                seeds: 0,
+                files: Vec::new(),
+                trackers: Vec::new(),
+                media_site: None,
+                media_format: None,
+                media_audio_only: false,
+                media_thumbnail: None,
+                media_duration: None,
+                media_formats: Vec::new(),
+                created_at: now,
+                updated_at: now,
+            };
+
+            self.db.upsert_task(&task)?;
+            self.tasks
+                .lock()
+                .unwrap()
+                .insert(task_id.clone(), task.clone());
+
+            self.spawn_tg_runner(task_id);
+            created.push(task);
+        }
+
+        Ok(created)
+    }
+
+    pub fn tg_export_scanned_media(
+        &self,
+        items: Vec<TelegramScannedMedia>,
+        peer_id: i64,
+        format: String,
+        dest_path: Option<String>,
+    ) -> Result<TelegramExportResult, String> {
+        if items.is_empty() {
+            return Err("没有可导出的媒体条目".to_string());
+        }
+        let path = if let Some(p) = dest_path.filter(|s| !s.trim().is_empty()) {
+            PathBuf::from(p)
+        } else {
+            let settings = self.get_settings();
+            let ext = if format.eq_ignore_ascii_case("links") || format.eq_ignore_ascii_case("txt")
+            {
+                "txt"
+            } else {
+                "json"
+            };
+            let ts = chrono::Utc::now().timestamp();
+            let fname = format!("tg_export_{}_{ts}.{ext}", peer_id.abs());
+            PathBuf::from(settings.download_dir).join(fname)
+        };
+        export_scanned_media(&items, peer_id, &format, &path)
+    }
+
+    pub async fn tg_forward_messages(
+        &self,
+        req: TelegramForwardRequest,
+    ) -> Result<TelegramForwardResult, String> {
+        let settings = self.get_settings();
+        self.tg_engine.forward_messages(&settings, &req).await
     }
 
     pub async fn pause_task(&self, task_id: &str) -> Result<(), String> {

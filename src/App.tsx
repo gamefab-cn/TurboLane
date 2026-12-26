@@ -26,6 +26,7 @@ import {
 import { NavFilter, Sidebar } from "./components/Sidebar";
 import { TaskDetailPanel } from "./components/TaskDetailPanel";
 import { TaskTable } from "./components/TaskTable";
+import { TelegramExplorerModal } from "./components/TelegramExplorerModal";
 import { TelegramModal } from "./components/TelegramModal";
 import type {
   AppSettings,
@@ -374,6 +375,7 @@ export function App() {
     "http" | "media" | "magnet" | "telegram" | null
   >(null);
   const [showTelegramModal, setShowTelegramModal] = useState(false);
+  const [showTelegramExplorer, setShowTelegramExplorer] = useState(false);
   const [tgStatus, setTgStatus] = useState<TelegramStatus>(DEFAULT_TG_STATUS);
   const [showSettings, setShowSettings] = useState(false);
   const [fileSelectTask, setFileSelectTask] = useState<DownloadTask | null>(null);
@@ -662,11 +664,17 @@ export function App() {
 
           <button
             type="button"
-            onClick={() => setShowTelegramModal(true)}
+            onClick={() => {
+              if (tgStatus.authorized) {
+                setShowTelegramExplorer(true);
+              } else {
+                setShowTelegramModal(true);
+              }
+            }}
             className="h-9 px-3.5 rounded-lg bg-[#182030] hover:bg-[#202b40] border border-[#28354e] text-[13px] font-medium text-[#e6edf3] inline-flex items-center gap-1.5 transition-colors cursor-pointer"
             title={
               tgStatus.authorized
-                ? `Telegram 已登录 (${tgStatus.displayName || tgStatus.username || "账号"})`
+                ? `Telegram 已登录 (${tgStatus.displayName || tgStatus.username || "账号"})，点击浏览频道/导出/转发`
                 : "点击配置代理并扫码登录 Telegram"
             }
           >
@@ -868,6 +876,7 @@ export function App() {
           defaultTgThreads={settings.tgThreads || 4}
           tgAuthorized={tgStatus.authorized}
           onOpenTelegramLogin={() => setShowTelegramModal(true)}
+          onOpenTelegramExplorer={() => setShowTelegramExplorer(true)}
           onClose={() => setNewTaskMode(null)}
           onSubmitHttp={async (payload) => {
             if (!inTauri) {
@@ -924,7 +933,28 @@ export function App() {
           status={tgStatus}
           onSaveSettings={handleUpdateSettings}
           onStatusUpdated={setTgStatus}
+          onOpenExplorer={() => {
+            setShowTelegramModal(false);
+            setShowTelegramExplorer(true);
+          }}
           onClose={() => setShowTelegramModal(false)}
+        />
+      )}
+
+      {showTelegramExplorer && (
+        <TelegramExplorerModal
+          settings={settings}
+          status={tgStatus}
+          onOpenAccountSettings={() => {
+            setShowTelegramExplorer(false);
+            setShowTelegramModal(true);
+          }}
+          onTasksCreated={async (_count, firstTaskId) => {
+            if (firstTaskId) setSelectedTaskId(firstTaskId);
+            await refreshAll();
+          }}
+          onNotify={showToast}
+          onClose={() => setShowTelegramExplorer(false)}
         />
       )}
 
