@@ -142,6 +142,8 @@ export interface AppSettings {
   tgDcPoolSize: number;
   tgThreads: number;
   tgUseTakeout: boolean;
+  tgFilenameTemplate: string;
+  tgRouteRules: TelegramForwardRouteRule[];
 }
 
 export interface TelegramStatus {
@@ -246,6 +248,84 @@ export interface TelegramForwardResult {
   reuploadedCount: number;
   failed: number;
   errors: string[];
+}
+
+export interface TelegramForwardRouteRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  mediaTypes: string[];
+  extensions: string[];
+  keyword: string | null;
+  minSizeBytes: number | null;
+  maxSizeBytes: number | null;
+  action: "forward" | "skip";
+  targetPeer: string;
+  targetTitle: string;
+}
+
+export interface TelegramForwardJob {
+  id: string;
+  sourcePeerId: number;
+  sourceTitle: string;
+  targetPeer: string;
+  targetTitle: string;
+  mode: "auto" | "direct" | "clone" | "reupload";
+  dropAuthor: boolean;
+  dropCaption: boolean;
+  useRouteRules: boolean;
+  routeRules: TelegramForwardRouteRule[];
+  messageIds: number[];
+  completedIds: number[];
+  skippedIds: number[];
+  failedIds: number[];
+  directCount: number;
+  reuploadedCount: number;
+  routedCount: number;
+  status: "queued" | "running" | "paused" | "completed" | "error";
+  lastError: string | null;
+  errors: string[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface TelegramCreateForwardJobRequest {
+  sourcePeerId: number;
+  sourceTitle: string;
+  messageIds: number[];
+  targetPeer: string;
+  targetTitle: string;
+  mode: "auto" | "direct" | "clone" | "reupload";
+  dropAuthor?: boolean;
+  dropCaption?: boolean;
+  useRouteRules?: boolean;
+}
+
+export interface TelegramUploadJob {
+  id: string;
+  filePath: string;
+  filename: string;
+  fileSize: number;
+  uploadedBytes: number;
+  uploadSpeed: number;
+  targetPeer: string;
+  targetTitle: string;
+  caption: string;
+  asPhoto: boolean;
+  threads: number;
+  status: "queued" | "uploading" | "paused" | "completed" | "error";
+  errorMessage: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface TelegramUploadRequest {
+  filePaths: string[];
+  targetPeer: string;
+  targetTitle: string;
+  caption?: string;
+  asPhoto?: boolean;
+  threads?: number;
 }
 
 export interface GlobalTelemetry {

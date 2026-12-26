@@ -64,6 +64,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   tgDcPoolSize: 4,
   tgThreads: 4,
   tgUseTakeout: true,
+  tgFilenameTemplate: "{name}",
+  tgRouteRules: [],
 };
 
 const DEFAULT_MEDIA_TOOLCHAIN: MediaToolchainStatus = {
@@ -945,6 +947,7 @@ export function App() {
         <TelegramExplorerModal
           settings={settings}
           status={tgStatus}
+          onSaveSettings={handleUpdateSettings}
           onOpenAccountSettings={() => {
             setShowTelegramExplorer(false);
             setShowTelegramModal(true);

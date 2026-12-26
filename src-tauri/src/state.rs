@@ -5,13 +5,16 @@ use crate::core::disk_io::{unique_path_if_needed, DiskIoEngine};
 use crate::core::http_engine::HttpEngine;
 use crate::core::media_engine::{detect_media_site, validate_format_selector, MediaEngine};
 use crate::core::rate_limiter::RateLimiter;
-use crate::core::tg_engine::{export_scanned_media, parse_tg_links, TgEngine};
+use crate::core::tg_engine::{
+    export_scanned_media, parse_tg_links, render_tg_filename_template, TgEngine, TgFilenameContext,
+};
 use crate::core::{
     normalize_info_hash, resolve_safe_path, sanitize_filename, AppSettings, ChunkCellState,
     DownloadTask, GlobalTelemetry, MediaProbeResult, MediaToolchainStatus, TaskKind, TaskStatus,
-    TelegramAuthStepResult, TelegramDialogItem, TelegramExportResult, TelegramForwardRequest,
-    TelegramForwardResult, TelegramQrLoginState, TelegramScanFilter, TelegramScanResult,
-    TelegramScannedMedia, TelegramStatus,
+    TelegramAuthStepResult, TelegramCreateForwardJobRequest, TelegramDialogItem,
+    TelegramExportResult, TelegramForwardJob, TelegramForwardRequest, TelegramForwardResult,
+    TelegramQrLoginState, TelegramScanFilter, TelegramScanResult, TelegramScannedMedia,
+    TelegramStatus, TelegramUploadJob, TelegramUploadRequest,
 };
 use crate::db::Database;
 use base64::Engine as _;
@@ -34,6 +37,10 @@ pub struct AppState {
     pub tg_engine: Arc<TgEngine>,
     pub tasks: Arc<Mutex<HashMap<String, DownloadTask>>>,
     pub cancellations: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    pub tg_forward_jobs: Arc<Mutex<HashMap<String, TelegramForwardJob>>>,
+    pub tg_forward_cancellations: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    pub tg_upload_jobs: Arc<Mutex<HashMap<String, TelegramUploadJob>>>,
+    pub tg_upload_cancellations: Arc<Mutex<HashMap<String, CancellationToken>>>,
     /// 仅保存在内存中的在线视频 Cookie（不落盘 SQLite，保障隐私安全）
     pub media_cookies: Arc<Mutex<HashMap<String, String>>>,
     pub settings: Arc<Mutex<AppSettings>>,
@@ -77,6 +84,16 @@ impl AppState {
             map.insert(t.id.clone(), t);
         }
 
+        let mut fwd_map = HashMap::new();
+        for j in db.load_tg_forward_jobs().unwrap_or_default() {
+            fwd_map.insert(j.id.clone(), j);
+        }
+
+        let mut up_map = HashMap::new();
+        for j in db.load_tg_upload_jobs().unwrap_or_default() {
+            up_map.insert(j.id.clone(), j);
+        }
+
         let state = Arc::new(Self {
             db,
             disk_io,
@@ -88,6 +105,10 @@ impl AppState {
             tg_engine,
             tasks: Arc::new(Mutex::new(map)),
             cancellations: Arc::new(Mutex::new(HashMap::new())),
+            tg_forward_jobs: Arc::new(Mutex::new(fwd_map)),
+            tg_forward_cancellations: Arc::new(Mutex::new(HashMap::new())),
+            tg_upload_jobs: Arc::new(Mutex::new(up_map)),
+            tg_upload_cancellations: Arc::new(Mutex::new(HashMap::new())),
             media_cookies: Arc::new(Mutex::new(HashMap::new())),
             settings: Arc::new(Mutex::new(settings)),
             speed_sparkline: Arc::new(Mutex::new(vec![0; 24])),
@@ -145,9 +166,16 @@ impl AppState {
     pub async fn get_telemetry(&self) -> GlobalTelemetry {
         let (total_down, total_up) = {
             let guard = self.tasks.lock().unwrap();
-            let d = guard.values().map(|t| t.download_speed).sum();
-            let u = guard.values().map(|t| t.upload_speed).sum();
-            (d, u)
+            let d: u64 = guard.values().map(|t| t.download_speed).sum();
+            let task_up: u64 = guard.values().map(|t| t.upload_speed).sum();
+            let tg_up: u64 = self
+                .tg_upload_jobs
+                .lock()
+                .unwrap()
+                .values()
+                .map(|u| u.upload_speed)
+                .sum();
+            (d, task_up.saturating_add(tg_up))
         };
         let buf = self.buffer_pool.snapshot();
         let (dht_nodes, dht_status) = self.bt_engine.dht_telemetry().await;
@@ -784,7 +812,18 @@ impl AppState {
                 if !seen_urls.insert(media.canonical_url.clone()) {
                     continue;
                 }
-                let safe_name = sanitize_filename(&media.filename);
+                let rendered_name = render_tg_filename_template(
+                    &settings.tg_filename_template,
+                    &TgFilenameContext {
+                        filename: &media.filename,
+                        msg_id: media.message_id,
+                        peer_label: &media.peer_label,
+                        media_type: &media.media_type,
+                        dc_id: media.dc_id,
+                        date_ts: media.date,
+                    },
+                );
+                let safe_name = sanitize_filename(&rendered_name);
                 let safe_path = resolve_safe_path(&target_dir, &safe_name)?;
                 let final_path = unique_path_if_needed(&safe_path);
                 let final_name = final_path
@@ -905,12 +944,14 @@ impl AppState {
         self.tg_engine.scan_chat_media(&settings, &filter).await
     }
 
-    /// 将已扫描的 Telegram 媒体项直接批量入队（免重复拉取消息元数据，经并发信号量平滑排队下载）
+    /// 将已扫描的 Telegram 媒体项直接批量入队（应用文件名模板 + 免重复拉取消息元数据 + 并发信号量平滑排队）
     pub async fn tg_enqueue_scanned_items(
         self: &Arc<Self>,
         items: Vec<TelegramScannedMedia>,
         save_dir: Option<String>,
         threads: Option<u32>,
+        peer_label: Option<String>,
+        filename_template: Option<String>,
     ) -> Result<Vec<DownloadTask>, String> {
         if items.is_empty() {
             return Err("请至少勾选一个要下载的 Telegram 媒体文件".to_string());
@@ -922,6 +963,9 @@ impl AppState {
                 .unwrap_or_else(|| settings.download_dir.clone()),
         );
         let thread_count = threads.unwrap_or(settings.tg_threads).clamp(1, 16);
+        let active_tpl = filename_template
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| settings.tg_filename_template.clone());
 
         let mut created = Vec::new();
         let mut seen_urls = std::collections::HashSet::new();
@@ -930,7 +974,23 @@ impl AppState {
             if !seen_urls.insert(item.canonical_url.clone()) {
                 continue;
             }
-            let safe_name = sanitize_filename(&item.filename);
+            let effective_peer = peer_label
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("peer_{}", item.peer_id.abs()));
+            let rendered_name = render_tg_filename_template(
+                &active_tpl,
+                &TgFilenameContext {
+                    filename: &item.filename,
+                    msg_id: item.msg_id,
+                    peer_label: &effective_peer,
+                    media_type: &item.media_type,
+                    dc_id: item.dc_id,
+                    date_ts: item.date,
+                },
+            );
+            let safe_name = sanitize_filename(&rendered_name);
             let safe_path = resolve_safe_path(&target_dir, &safe_name)?;
             let final_path = unique_path_if_needed(&safe_path);
             let final_name = final_path
@@ -1029,6 +1089,285 @@ impl AppState {
     ) -> Result<TelegramForwardResult, String> {
         let settings = self.get_settings();
         self.tg_engine.forward_messages(&settings, &req).await
+    }
+
+    /// 列出所有 SQLite 持久化的断点转发任务（按更新时间倒序）
+    pub fn tg_list_forward_jobs(&self) -> Vec<TelegramForwardJob> {
+        let mut list: Vec<TelegramForwardJob> = self
+            .tg_forward_jobs
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect();
+        list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        list
+    }
+
+    /// 创建并启动一个支持 SQLite 断点续传与规则路由的 Telegram 转发任务
+    pub fn tg_create_forward_job(
+        self: &Arc<Self>,
+        req: TelegramCreateForwardJobRequest,
+    ) -> Result<TelegramForwardJob, String> {
+        if req.message_ids.is_empty() {
+            return Err("请至少勾选一条要转发的消息".to_string());
+        }
+        if req.target_peer.trim().is_empty() {
+            return Err("请选择目标对话或填写目标 @username / 频道 ID".to_string());
+        }
+        let mut msg_ids = req.message_ids;
+        msg_ids.sort_unstable();
+        msg_ids.dedup();
+
+        let settings = self.get_settings();
+        let now = chrono::Utc::now().timestamp();
+        let job_id = uuid::Uuid::new_v4().to_string();
+        let job = TelegramForwardJob {
+            id: job_id.clone(),
+            source_peer_id: req.source_peer_id,
+            source_title: if req.source_title.trim().is_empty() {
+                format!("对话 {}", req.source_peer_id)
+            } else {
+                req.source_title
+            },
+            target_peer: req.target_peer.trim().to_string(),
+            target_title: if req.target_title.trim().is_empty() {
+                req.target_peer.trim().to_string()
+            } else {
+                req.target_title
+            },
+            mode: req.mode,
+            drop_author: req.drop_author,
+            drop_caption: req.drop_caption,
+            use_route_rules: req.use_route_rules,
+            route_rules: if req.use_route_rules {
+                settings.tg_route_rules.clone()
+            } else {
+                Vec::new()
+            },
+            message_ids: msg_ids,
+            completed_ids: Vec::new(),
+            skipped_ids: Vec::new(),
+            failed_ids: Vec::new(),
+            direct_count: 0,
+            reuploaded_count: 0,
+            routed_count: 0,
+            status: "queued".to_string(),
+            last_error: None,
+            errors: Vec::new(),
+            created_at: now,
+            updated_at: now,
+        };
+
+        self.db.upsert_tg_forward_job(&job)?;
+        self.tg_forward_jobs
+            .lock()
+            .unwrap()
+            .insert(job_id.clone(), job.clone());
+        self.spawn_tg_forward_job(job_id);
+        Ok(job)
+    }
+
+    pub fn tg_pause_forward_job(&self, job_id: &str) -> Result<(), String> {
+        if let Some(tok) = self.tg_forward_cancellations.lock().unwrap().remove(job_id) {
+            tok.cancel();
+        }
+        let mut guard = self.tg_forward_jobs.lock().unwrap();
+        if let Some(j) = guard.get_mut(job_id) {
+            if j.status != "completed" {
+                j.status = "paused".to_string();
+                j.updated_at = chrono::Utc::now().timestamp();
+                let _ = self.db.upsert_tg_forward_job(j);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn tg_resume_forward_job(self: &Arc<Self>, job_id: &str) -> Result<(), String> {
+        {
+            let guard = self.tg_forward_jobs.lock().unwrap();
+            let Some(job) = guard.get(job_id) else {
+                return Err("转发任务不存在".to_string());
+            };
+            if job.status == "completed" {
+                return Ok(());
+            }
+        }
+        self.spawn_tg_forward_job(job_id.to_string());
+        Ok(())
+    }
+
+    pub fn tg_delete_forward_job(&self, job_id: &str) -> Result<(), String> {
+        if let Some(tok) = self.tg_forward_cancellations.lock().unwrap().remove(job_id) {
+            tok.cancel();
+        }
+        self.tg_forward_jobs.lock().unwrap().remove(job_id);
+        self.db.delete_tg_forward_job(job_id)?;
+        Ok(())
+    }
+
+    fn spawn_tg_forward_job(self: &Arc<Self>, job_id: String) {
+        let cancel = CancellationToken::new();
+        {
+            let mut map = self.tg_forward_cancellations.lock().unwrap();
+            if let Some(old) = map.insert(job_id.clone(), cancel.clone()) {
+                old.cancel();
+            }
+        }
+        let engine = self.tg_engine.clone();
+        let settings = self.get_settings();
+        let jobs = self.tg_forward_jobs.clone();
+        let cancels = self.tg_forward_cancellations.clone();
+        let jid = job_id.clone();
+
+        tokio::spawn(async move {
+            engine.run_forward_job(jid.clone(), settings, jobs, cancel).await;
+            cancels.lock().unwrap().remove(&jid);
+        });
+    }
+
+    /// 列出所有 Telegram 大文件并发上传任务（按更新时间倒序）
+    pub fn tg_list_upload_jobs(&self) -> Vec<TelegramUploadJob> {
+        let mut list: Vec<TelegramUploadJob> = self
+            .tg_upload_jobs
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect();
+        list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        list
+    }
+
+    /// 批量创建本地大文件并发上传至 Telegram 频道 / 收藏夹任务
+    pub fn tg_create_upload_jobs(
+        self: &Arc<Self>,
+        req: TelegramUploadRequest,
+    ) -> Result<Vec<TelegramUploadJob>, String> {
+        if req.file_paths.is_empty() {
+            return Err("请至少选择一个本地文件".to_string());
+        }
+        if req.target_peer.trim().is_empty() {
+            return Err("请选择目标对话或输入 @username / 频道 ID".to_string());
+        }
+
+        let settings = self.get_settings();
+        let threads = req.threads.unwrap_or(settings.tg_threads).clamp(1, 8);
+        let mut created = Vec::new();
+
+        for raw_path in req.file_paths {
+            let trimmed = raw_path.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let p = PathBuf::from(trimmed);
+            let meta = std::fs::metadata(&p)
+                .map_err(|e| format!("无法读取文件 {trimmed}: {e}"))?;
+            if !meta.is_file() {
+                return Err(format!("路径不是普通文件: {trimmed}"));
+            }
+            let filename = p
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "upload.bin".to_string());
+
+            let now = chrono::Utc::now().timestamp();
+            let job_id = uuid::Uuid::new_v4().to_string();
+            let job = TelegramUploadJob {
+                id: job_id.clone(),
+                file_path: trimmed.to_string(),
+                filename,
+                file_size: meta.len(),
+                uploaded_bytes: 0,
+                upload_speed: 0,
+                target_peer: req.target_peer.trim().to_string(),
+                target_title: if req.target_title.trim().is_empty() {
+                    req.target_peer.trim().to_string()
+                } else {
+                    req.target_title.clone()
+                },
+                caption: req.caption.clone(),
+                as_photo: req.as_photo,
+                threads,
+                status: "queued".to_string(),
+                error_message: None,
+                created_at: now,
+                updated_at: now,
+            };
+
+            self.db.upsert_tg_upload_job(&job)?;
+            self.tg_upload_jobs
+                .lock()
+                .unwrap()
+                .insert(job_id.clone(), job.clone());
+            self.spawn_tg_upload_job(job_id);
+            created.push(job);
+        }
+
+        if created.is_empty() {
+            return Err("未选中任何有效文件".to_string());
+        }
+
+        Ok(created)
+    }
+
+    pub fn tg_pause_upload_job(&self, job_id: &str) -> Result<(), String> {
+        if let Some(tok) = self.tg_upload_cancellations.lock().unwrap().remove(job_id) {
+            tok.cancel();
+        }
+        let mut guard = self.tg_upload_jobs.lock().unwrap();
+        if let Some(j) = guard.get_mut(job_id) {
+            if j.status != "completed" {
+                j.status = "paused".to_string();
+                j.upload_speed = 0;
+                j.updated_at = chrono::Utc::now().timestamp();
+                let _ = self.db.upsert_tg_upload_job(j);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn tg_resume_upload_job(self: &Arc<Self>, job_id: &str) -> Result<(), String> {
+        {
+            let guard = self.tg_upload_jobs.lock().unwrap();
+            let Some(job) = guard.get(job_id) else {
+                return Err("上传任务不存在".to_string());
+            };
+            if job.status == "completed" {
+                return Ok(());
+            }
+        }
+        self.spawn_tg_upload_job(job_id.to_string());
+        Ok(())
+    }
+
+    pub fn tg_delete_upload_job(&self, job_id: &str) -> Result<(), String> {
+        if let Some(tok) = self.tg_upload_cancellations.lock().unwrap().remove(job_id) {
+            tok.cancel();
+        }
+        self.tg_upload_jobs.lock().unwrap().remove(job_id);
+        self.db.delete_tg_upload_job(job_id)?;
+        Ok(())
+    }
+
+    fn spawn_tg_upload_job(self: &Arc<Self>, job_id: String) {
+        let cancel = CancellationToken::new();
+        {
+            let mut map = self.tg_upload_cancellations.lock().unwrap();
+            if let Some(old) = map.insert(job_id.clone(), cancel.clone()) {
+                old.cancel();
+            }
+        }
+        let engine = self.tg_engine.clone();
+        let settings = self.get_settings();
+        let jobs = self.tg_upload_jobs.clone();
+        let cancels = self.tg_upload_cancellations.clone();
+        let jid = job_id.clone();
+
+        tokio::spawn(async move {
+            engine.run_upload_job(jid.clone(), settings, jobs, cancel).await;
+            cancels.lock().unwrap().remove(&jid);
+        });
     }
 
     pub async fn pause_task(&self, task_id: &str) -> Result<(), String> {

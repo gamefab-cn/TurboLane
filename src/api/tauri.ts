@@ -7,8 +7,10 @@ import type {
   MediaProbeResult,
   MediaToolchainStatus,
   TelegramAuthStepResult,
+  TelegramCreateForwardJobRequest,
   TelegramDialogItem,
   TelegramExportResult,
+  TelegramForwardJob,
   TelegramForwardRequest,
   TelegramForwardResult,
   TelegramQrLoginState,
@@ -16,6 +18,8 @@ import type {
   TelegramScanResult,
   TelegramScannedMedia,
   TelegramStatus,
+  TelegramUploadJob,
+  TelegramUploadRequest,
 } from "../types/download";
 
 export function isTauriRuntime(): boolean {
@@ -195,11 +199,15 @@ export const api = {
     items: TelegramScannedMedia[];
     saveDir?: string;
     threads?: number;
+    peerLabel?: string;
+    filenameTemplate?: string;
   }): Promise<DownloadTask[]> {
     return invoke<DownloadTask[]>("tg_enqueue_scanned_items", {
       items: params.items,
       saveDir: params.saveDir || null,
       threads: params.threads ?? null,
+      peerLabel: params.peerLabel || null,
+      filenameTemplate: params.filenameTemplate || null,
     });
   },
 
@@ -219,6 +227,48 @@ export const api = {
 
   tgForwardMessages(request: TelegramForwardRequest): Promise<TelegramForwardResult> {
     return invoke<TelegramForwardResult>("tg_forward_messages", { request });
+  },
+
+  tgListForwardJobs(): Promise<TelegramForwardJob[]> {
+    return invoke<TelegramForwardJob[]>("tg_list_forward_jobs");
+  },
+
+  tgCreateForwardJob(
+    request: TelegramCreateForwardJobRequest
+  ): Promise<TelegramForwardJob> {
+    return invoke<TelegramForwardJob>("tg_create_forward_job", { request });
+  },
+
+  tgPauseForwardJob(jobId: string): Promise<void> {
+    return invoke<void>("tg_pause_forward_job", { jobId });
+  },
+
+  tgResumeForwardJob(jobId: string): Promise<void> {
+    return invoke<void>("tg_resume_forward_job", { jobId });
+  },
+
+  tgDeleteForwardJob(jobId: string): Promise<void> {
+    return invoke<void>("tg_delete_forward_job", { jobId });
+  },
+
+  tgListUploadJobs(): Promise<TelegramUploadJob[]> {
+    return invoke<TelegramUploadJob[]>("tg_list_upload_jobs");
+  },
+
+  tgCreateUploadJobs(request: TelegramUploadRequest): Promise<TelegramUploadJob[]> {
+    return invoke<TelegramUploadJob[]>("tg_create_upload_jobs", { request });
+  },
+
+  tgPauseUploadJob(jobId: string): Promise<void> {
+    return invoke<void>("tg_pause_upload_job", { jobId });
+  },
+
+  tgResumeUploadJob(jobId: string): Promise<void> {
+    return invoke<void>("tg_resume_upload_job", { jobId });
+  },
+
+  tgDeleteUploadJob(jobId: string): Promise<void> {
+    return invoke<void>("tg_delete_upload_job", { jobId });
   },
 
   confirmBtFiles(params: {

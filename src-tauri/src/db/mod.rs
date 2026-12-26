@@ -1,5 +1,6 @@
 use crate::core::{
-    AppSettings, DownloadTask, SegmentState, TaskFileEntry, TaskKind, TaskStatus, TrackerInfo,
+    AppSettings, DownloadTask, SegmentState, TaskFileEntry, TaskKind, TaskStatus,
+    TelegramForwardJob, TelegramUploadJob, TrackerInfo,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
@@ -73,6 +74,18 @@ impl Database {
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value_json TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS tg_forward_jobs (
+                id TEXT PRIMARY KEY,
+                payload_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS tg_upload_jobs (
+                id TEXT PRIMARY KEY,
+                payload_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
             );
             ",
         )
@@ -406,6 +419,89 @@ impl Database {
             .map_err(|e| format!("删除任务失败: {e}"))?;
         Ok(())
     }
+
+    pub fn upsert_tg_forward_job(&self, job: &TelegramForwardJob) -> Result<(), String> {
+        let json = serde_json::to_string(job).map_err(|e| e.to_string())?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO tg_forward_jobs (id, payload_json, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json, updated_at = excluded.updated_at",
+            params![job.id, json, job.updated_at],
+        )
+        .map_err(|e| format!("持久化 Telegram 转发任务失败: {e}"))?;
+        Ok(())
+    }
+
+    pub fn load_tg_forward_jobs(&self) -> Result<Vec<TelegramForwardJob>, String> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT payload_json FROM tg_forward_jobs ORDER BY updated_at DESC")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let Ok(raw) = row {
+                if let Ok(mut job) = serde_json::from_str::<TelegramForwardJob>(&raw) {
+                    if job.status == "running" || job.status == "queued" {
+                        job.status = "paused".to_string();
+                    }
+                    out.push(job);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn delete_tg_forward_job(&self, job_id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM tg_forward_jobs WHERE id = ?1", params![job_id])
+            .map_err(|e| format!("删除 Telegram 转发任务失败: {e}"))?;
+        Ok(())
+    }
+
+    pub fn upsert_tg_upload_job(&self, job: &TelegramUploadJob) -> Result<(), String> {
+        let json = serde_json::to_string(job).map_err(|e| e.to_string())?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO tg_upload_jobs (id, payload_json, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json, updated_at = excluded.updated_at",
+            params![job.id, json, job.updated_at],
+        )
+        .map_err(|e| format!("持久化 Telegram 上传任务失败: {e}"))?;
+        Ok(())
+    }
+
+    pub fn load_tg_upload_jobs(&self) -> Result<Vec<TelegramUploadJob>, String> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT payload_json FROM tg_upload_jobs ORDER BY updated_at DESC")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let Ok(raw) = row {
+                if let Ok(mut job) = serde_json::from_str::<TelegramUploadJob>(&raw) {
+                    if job.status == "uploading" || job.status == "queued" {
+                        job.status = "paused".to_string();
+                        job.upload_speed = 0;
+                    }
+                    out.push(job);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn delete_tg_upload_job(&self, job_id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM tg_upload_jobs WHERE id = ?1", params![job_id])
+            .map_err(|e| format!("删除 Telegram 上传任务失败: {e}"))?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -475,5 +571,64 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].segments.len(), 1);
         assert_eq!(loaded[0].segments[0].current, 2500);
+    }
+
+    #[test]
+    fn test_db_tg_jobs_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("turbolane.db")).unwrap();
+
+        let fjob = TelegramForwardJob {
+            id: "fwd-1".into(),
+            source_peer_id: -10012345,
+            source_title: "Source".into(),
+            target_peer: "me".into(),
+            target_title: "Saved".into(),
+            mode: "auto".into(),
+            drop_author: false,
+            drop_caption: false,
+            use_route_rules: true,
+            route_rules: vec![],
+            message_ids: vec![1, 2, 3],
+            completed_ids: vec![1],
+            skipped_ids: vec![],
+            failed_ids: vec![],
+            direct_count: 1,
+            reuploaded_count: 0,
+            routed_count: 0,
+            status: "running".into(),
+            last_error: None,
+            errors: vec![],
+            created_at: 100,
+            updated_at: 200,
+        };
+        db.upsert_tg_forward_job(&fjob).unwrap();
+        let loaded_f = db.load_tg_forward_jobs().unwrap();
+        assert_eq!(loaded_f.len(), 1);
+        assert_eq!(loaded_f[0].status, "paused");
+        assert_eq!(loaded_f[0].completed_ids, vec![1]);
+
+        let ujob = TelegramUploadJob {
+            id: "up-1".into(),
+            file_path: "/tmp/demo.mkv".into(),
+            filename: "demo.mkv".into(),
+            file_size: 2048,
+            uploaded_bytes: 512,
+            upload_speed: 100,
+            target_peer: "me".into(),
+            target_title: "Saved".into(),
+            caption: "hi".into(),
+            as_photo: false,
+            threads: 4,
+            status: "uploading".into(),
+            error_message: None,
+            created_at: 100,
+            updated_at: 200,
+        };
+        db.upsert_tg_upload_job(&ujob).unwrap();
+        let loaded_u = db.load_tg_upload_jobs().unwrap();
+        assert_eq!(loaded_u.len(), 1);
+        assert_eq!(loaded_u[0].status, "paused");
+        assert_eq!(loaded_u[0].upload_speed, 0);
     }
 }

@@ -187,6 +187,10 @@ fn default_tg_threads() -> u32 {
     4
 }
 
+fn default_tg_filename_template() -> String {
+    "{name}".to_string()
+}
+
 fn default_true() -> bool {
     true
 }
@@ -221,7 +225,7 @@ pub struct AppSettings {
     pub ytdlp_path: String,
     #[serde(default)]
     pub ffmpeg_path: String,
-    // Telegram MTProto 阶段 1 配置（兼容旧版 SQLite JSON 反序列化）
+    // Telegram MTProto 配置（兼容旧版 SQLite JSON 反序列化）
     #[serde(default)]
     pub tg_api_id: i32,
     #[serde(default)]
@@ -234,6 +238,10 @@ pub struct AppSettings {
     pub tg_threads: u32,
     #[serde(default = "default_true")]
     pub tg_use_takeout: bool,
+    #[serde(default = "default_tg_filename_template")]
+    pub tg_filename_template: String,
+    #[serde(default)]
+    pub tg_route_rules: Vec<TelegramForwardRouteRule>,
 }
 
 impl Default for AppSettings {
@@ -267,6 +275,8 @@ impl Default for AppSettings {
             tg_dc_pool_size: 4,
             tg_threads: 4,
             tg_use_takeout: true,
+            tg_filename_template: default_tg_filename_template(),
+            tg_route_rules: Vec::new(),
         }
     }
 }
@@ -425,6 +435,132 @@ pub struct TelegramForwardResult {
     pub reuploaded_count: usize,
     pub failed: usize,
     pub errors: Vec<String>,
+}
+
+/// 桌面端转发规则路由（按媒体类型/扩展名/关键词/体积自动分流目标频道或跳过）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TelegramForwardRouteRule {
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// 媒体类型白名单（空表示匹配任意类型）："video" | "photo" | "audio" | "document" | "voice" | "sticker"
+    #[serde(default)]
+    pub media_types: Vec<String>,
+    /// 扩展名白名单（空表示匹配任意扩展名）
+    #[serde(default)]
+    pub extensions: Vec<String>,
+    /// 文件名或正文关键词（不区分大小写）
+    #[serde(default)]
+    pub keyword: Option<String>,
+    #[serde(default)]
+    pub min_size_bytes: Option<u64>,
+    #[serde(default)]
+    pub max_size_bytes: Option<u64>,
+    /// "forward" | "skip"
+    #[serde(default = "default_route_action")]
+    pub action: String,
+    /// 动作=forward 时的目标对话（"me" / "@username" / Bot API 对话 ID）
+    #[serde(default)]
+    pub target_peer: String,
+    #[serde(default)]
+    pub target_title: String,
+}
+
+fn default_route_action() -> String {
+    "forward".to_string()
+}
+
+/// 可持久化断点续传的 Telegram 转发任务
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelegramForwardJob {
+    pub id: String,
+    pub source_peer_id: i64,
+    pub source_title: String,
+    pub target_peer: String,
+    pub target_title: String,
+    /// "auto" | "direct" | "clone" | "reupload"
+    pub mode: String,
+    pub drop_author: bool,
+    pub drop_caption: bool,
+    #[serde(default)]
+    pub use_route_rules: bool,
+    #[serde(default)]
+    pub route_rules: Vec<TelegramForwardRouteRule>,
+    pub message_ids: Vec<i32>,
+    /// 已完成检查点消息 ID（用于暂停/崩溃/重启后跳过已完成条目断点续传）
+    #[serde(default)]
+    pub completed_ids: Vec<i32>,
+    #[serde(default)]
+    pub skipped_ids: Vec<i32>,
+    #[serde(default)]
+    pub failed_ids: Vec<i32>,
+    pub direct_count: usize,
+    pub reuploaded_count: usize,
+    pub routed_count: usize,
+    /// "queued" | "running" | "paused" | "completed" | "error"
+    pub status: String,
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub errors: Vec<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// 创建断点转发任务请求
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelegramCreateForwardJobRequest {
+    pub source_peer_id: i64,
+    pub source_title: String,
+    pub message_ids: Vec<i32>,
+    pub target_peer: String,
+    pub target_title: String,
+    pub mode: String,
+    #[serde(default)]
+    pub drop_author: bool,
+    #[serde(default)]
+    pub drop_caption: bool,
+    #[serde(default)]
+    pub use_route_rules: bool,
+}
+
+/// 并发上传大文件至 Telegram 频道 / 收藏夹任务
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelegramUploadJob {
+    pub id: String,
+    pub file_path: String,
+    pub filename: String,
+    pub file_size: u64,
+    pub uploaded_bytes: u64,
+    pub upload_speed: u64,
+    pub target_peer: String,
+    pub target_title: String,
+    pub caption: String,
+    pub as_photo: bool,
+    pub threads: u32,
+    /// "queued" | "uploading" | "paused" | "completed" | "error"
+    pub status: String,
+    pub error_message: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// 批量创建 Telegram 并发上传任务请求
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelegramUploadRequest {
+    pub file_paths: Vec<String>,
+    pub target_peer: String,
+    pub target_title: String,
+    #[serde(default)]
+    pub caption: String,
+    #[serde(default)]
+    pub as_photo: bool,
+    pub threads: Option<u32>,
 }
 
 /// 全局实时遥测（驱动侧栏与顶栏仪表）

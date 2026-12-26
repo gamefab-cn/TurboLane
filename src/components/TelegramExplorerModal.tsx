@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { save as saveDialog, open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   Bookmark,
@@ -7,11 +7,14 @@ import {
   FileArchive,
   FileDown,
   FileText,
+  FileUp,
   Film,
   Filter,
   FolderOpen,
   Forward,
+  GitBranch,
   Image as ImageIcon,
+  ListChecks,
   Loader2,
   Lock,
   Mic,
@@ -20,6 +23,7 @@ import {
   Search,
   Send,
   Settings,
+  Tag,
   User,
   Users,
   X,
@@ -28,21 +32,31 @@ import { api, isTauriRuntime } from "../api/tauri";
 import type {
   AppSettings,
   TelegramDialogItem,
+  TelegramForwardJob,
   TelegramForwardResult,
   TelegramScannedMedia,
   TelegramScanResult,
   TelegramStatus,
+  TelegramUploadJob,
 } from "../types/download";
 import { formatBytes } from "../utils/format";
+import {
+  ForwardJobsPanel,
+  RouteRulesPanel,
+  UploadPanel,
+} from "./TelegramPhase3Panels";
 
 interface TelegramExplorerModalProps {
   settings: AppSettings;
   status: TelegramStatus;
+  onSaveSettings: (next: AppSettings) => Promise<void>;
   onOpenAccountSettings: () => void;
   onTasksCreated: (count: number, firstTaskId?: string) => void;
   onNotify: (msg: string) => void;
   onClose: () => void;
 }
+
+type WorkspaceTab = "scan" | "forward_jobs" | "upload" | "rules";
 
 const MEDIA_TYPE_OPTIONS: { id: string; label: string }[] = [
   { id: "video", label: "视频" },
@@ -95,12 +109,14 @@ function renderMediaIcon(mediaType: TelegramScannedMedia["mediaType"]) {
 export const TelegramExplorerModal: React.FC<TelegramExplorerModalProps> = ({
   settings,
   status,
+  onSaveSettings,
   onOpenAccountSettings,
   onTasksCreated,
   onNotify,
   onClose,
 }) => {
   const inTauri = isTauriRuntime();
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>("scan");
 
   // 左侧对话列表状态
   const [dialogs, setDialogs] = useState<TelegramDialogItem[]>([]);
@@ -126,23 +142,61 @@ export const TelegramExplorerModal: React.FC<TelegramExplorerModalProps> = ({
   const [scanning, setScanning] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
 
-  // 下载与导出设置
+  // 下载与导出设置（支持阶段 3 文件名模板）
   const [saveDir, setSaveDir] = useState(settings.downloadDir);
+  const [filenameTemplate, setFilenameTemplate] = useState(
+    settings.tgFilenameTemplate || "{name}"
+  );
   const [exportFormat, setExportFormat] = useState<"tdl_json" | "json" | "links">("tdl_json");
   const [enqueueing, setEnqueueing] = useState(false);
   const [exporting, setExporting] = useState(false);
 
-  // 转发工具面板状态
+  // 转发工具面板状态（支持阶段 3 断点转发任务 + 规则路由）
   const [showForwardPanel, setShowForwardPanel] = useState(false);
   const [forwardTarget, setForwardTarget] = useState("me");
   const [forwardCustomTarget, setForwardCustomTarget] = useState("");
   const [forwardMode, setForwardMode] = useState<"auto" | "direct" | "clone" | "reupload">("auto");
   const [dropAuthor, setDropAuthor] = useState(false);
   const [dropCaption, setDropCaption] = useState(false);
+  const [useRouteRules, setUseRouteRules] = useState(false);
   const [forwarding, setForwarding] = useState(false);
   const [forwardReport, setForwardReport] = useState<TelegramForwardResult | null>(null);
 
+  // 阶段 3：断点转发任务队列、大文件并发上传队列
+  const [forwardJobs, setForwardJobs] = useState<TelegramForwardJob[]>([]);
+  const [uploadJobs, setUploadJobs] = useState<TelegramUploadJob[]>([]);
+  const [uploadTargetPeer, setUploadTargetPeer] = useState("me");
+
   const [error, setError] = useState<string | null>(null);
+
+  const enabledRulesCount = useMemo(
+    () => (settings.tgRouteRules || []).filter((r) => r.enabled).length,
+    [settings.tgRouteRules]
+  );
+
+  const activeForwardCount = useMemo(
+    () => forwardJobs.filter((j) => j.status === "running" || j.status === "queued").length,
+    [forwardJobs]
+  );
+
+  const activeUploadCount = useMemo(
+    () => uploadJobs.filter((j) => j.status === "uploading" || j.status === "queued").length,
+    [uploadJobs]
+  );
+
+  const refreshPhase3Jobs = useCallback(async () => {
+    if (!inTauri || !status.authorized) return;
+    try {
+      const [fJobs, uJobs] = await Promise.all([
+        api.tgListForwardJobs(),
+        api.tgListUploadJobs(),
+      ]);
+      setForwardJobs(fJobs);
+      setUploadJobs(uJobs);
+    } catch {
+      // 忽略单次轮询抖动
+    }
+  }, [inTauri, status.authorized]);
 
   const loadDialogs = async () => {
     if (!inTauri || !status.authorized) return;
@@ -159,10 +213,17 @@ export const TelegramExplorerModal: React.FC<TelegramExplorerModalProps> = ({
   };
 
   useEffect(() => {
+    setFilenameTemplate(settings.tgFilenameTemplate || "{name}");
+  }, [settings.tgFilenameTemplate]);
+
+  useEffect(() => {
     if (status.authorized && inTauri) {
       loadDialogs();
+      refreshPhase3Jobs();
+      const timer = window.setInterval(refreshPhase3Jobs, 1500);
+      return () => window.clearInterval(timer);
     }
-  }, [status.authorized, inTauri]);
+  }, [status.authorized, inTauri, refreshPhase3Jobs]);
 
   const filteredDialogs = useMemo(() => {
     const q = dialogSearch.trim().toLowerCase();
@@ -278,12 +339,20 @@ export const TelegramExplorerModal: React.FC<TelegramExplorerModalProps> = ({
   const handleSelectDialog = (d: TelegramDialogItem) => {
     setSelectedDialog(d);
     setManualChatInput("");
+    if (activeTab === "upload") {
+      setUploadTargetPeer(d.dialogKind === "saved" ? "me" : String(d.peerId));
+      return;
+    }
+    if (activeTab !== "scan") {
+      setActiveTab("scan");
+    }
     runScan({ peerId: d.peerId, chatInput: null, append: false, offsetId: null });
   };
 
   const handleManualScan = () => {
     if (!manualChatInput.trim()) return;
     setSelectedDialog(null);
+    setActiveTab("scan");
     runScan({ peerId: null, chatInput: manualChatInput.trim(), append: false, offsetId: null });
   };
 
@@ -337,13 +406,21 @@ export const TelegramExplorerModal: React.FC<TelegramExplorerModalProps> = ({
     setEnqueueing(true);
     setError(null);
     try {
+      const peerLabel =
+        scanResult?.peerUsername || scanResult?.peerTitle || undefined;
       const created = await api.tgEnqueueScannedItems({
         items: targetItems,
         saveDir: saveDir.trim() || undefined,
         threads: settings.tgThreads || 4,
+        peerLabel,
+        filenameTemplate: filenameTemplate.trim() || undefined,
       });
       onTasksCreated(created.length, created[0]?.id);
-      onNotify(`已批量加入 ${created.length} 个 Telegram 多线程下载任务（自动并发排队防限流）`);
+      onNotify(
+        `已批量加入 ${created.length} 个 Telegram 多线程下载任务（模板: ${
+          filenameTemplate.trim() || "{name}"
+        }）`
+      );
     } catch (e) {
       setError(String(e));
     } finally {
@@ -388,7 +465,13 @@ export const TelegramExplorerModal: React.FC<TelegramExplorerModalProps> = ({
     }
   };
 
-  const handleForward = async () => {
+  const resolveForwardTargetTitle = (peer: string): string => {
+    if (peer === "me") return "收藏夹 (Saved Messages)";
+    const d = dialogs.find((x) => String(x.peerId) === peer);
+    return d ? d.title : peer;
+  };
+
+  const handleCreateForwardJob = async () => {
     if (!scanResult) return;
     const targetItems = selectedItems.length > 0 ? selectedItems : [];
     if (targetItems.length === 0) {
@@ -406,17 +489,24 @@ export const TelegramExplorerModal: React.FC<TelegramExplorerModalProps> = ({
     setError(null);
     setForwardReport(null);
     try {
-      const res = await api.tgForwardMessages({
+      await api.tgCreateForwardJob({
         sourcePeerId: scanResult.peerId,
+        sourceTitle: scanResult.peerTitle,
         messageIds: targetItems.map((i) => i.msgId),
         targetPeer: target,
+        targetTitle: resolveForwardTargetTitle(target),
         mode: forwardMode,
         dropAuthor: dropAuthor || forwardMode === "clone",
         dropCaption,
+        useRouteRules,
       });
-      setForwardReport(res);
+      setShowForwardPanel(false);
+      await refreshPhase3Jobs();
+      setActiveTab("forward_jobs");
       onNotify(
-        `转发完成：成功 ${res.succeeded}/${res.total}（直转 ${res.directCount}，重传 ${res.reuploadedCount}）`
+        `已创建断点转发任务（共 ${targetItems.length} 条，支持暂停/重启续传${
+          useRouteRules ? " · 已启用规则路由" : ""
+        }）`
       );
     } catch (e) {
       setError(String(e));
@@ -431,7 +521,7 @@ export const TelegramExplorerModal: React.FC<TelegramExplorerModalProps> = ({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-[1140px] h-[86vh] flex flex-col rounded-2xl bg-[#111723] border border-[#27344d] shadow-2xl overflow-hidden"
+        className="w-full max-w-[1160px] h-[87vh] flex flex-col rounded-2xl bg-[#111723] border border-[#27344d] shadow-2xl overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
         {/* 顶栏 */}
@@ -439,7 +529,7 @@ export const TelegramExplorerModal: React.FC<TelegramExplorerModalProps> = ({
           <div className="flex items-center gap-2.5">
             <Send className="w-4 h-4 text-sky-400" />
             <h2 className="text-[14.5px] font-semibold text-[#eef3fb]">
-              Telegram 频道浏览、过滤导出与跨频道转发
+              Telegram 极速工作台 · 频道下载 / 断点转发 / 大文件上传 / 规则路由
             </h2>
             {status.authorized && (
               <span className="text-[11px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
@@ -617,8 +707,129 @@ export const TelegramExplorerModal: React.FC<TelegramExplorerModalProps> = ({
               </div>
             </aside>
 
-            {/* 右栏：过滤栏 + 扫描结果列表 + 底部批量下载/导出/转发 */}
+            {/* 右栏：阶段 3 多工作区（频道扫描 / 断点转发任务 / 大文件并发上传 / 规则路由） */}
             <div className="flex-1 min-w-0 flex flex-col bg-[#121825]">
+              {/* 顶部功能标签栏 */}
+              <div className="px-3.5 pt-2.5 pb-0 border-b border-[#1f293d] bg-[#131a29] flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("scan")}
+                  className={`px-3 py-2 text-[12.5px] font-medium rounded-t-lg border-b-2 inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                    activeTab === "scan"
+                      ? "border-sky-400 text-sky-300 bg-[#172235]"
+                      : "border-transparent text-[#8d9cb5] hover:text-white"
+                  }`}
+                >
+                  <Search className="w-3.5 h-3.5" />
+                  频道扫描与下载
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveTab("forward_jobs");
+                    refreshPhase3Jobs();
+                  }}
+                  className={`px-3 py-2 text-[12.5px] font-medium rounded-t-lg border-b-2 inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                    activeTab === "forward_jobs"
+                      ? "border-sky-400 text-sky-300 bg-[#172235]"
+                      : "border-transparent text-[#8d9cb5] hover:text-white"
+                  }`}
+                >
+                  <ListChecks className="w-3.5 h-3.5" />
+                  断点转发任务
+                  {forwardJobs.length > 0 && (
+                    <span
+                      className={`px-1.5 py-0.2 rounded-full text-[10.5px] tabular-nums ${
+                        activeForwardCount > 0
+                          ? "bg-sky-500/25 text-sky-200"
+                          : "bg-[#1f2a40] text-[#9fb0cc]"
+                      }`}
+                    >
+                      {activeForwardCount > 0 ? activeForwardCount : forwardJobs.length}
+                    </span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveTab("upload");
+                    refreshPhase3Jobs();
+                  }}
+                  className={`px-3 py-2 text-[12.5px] font-medium rounded-t-lg border-b-2 inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                    activeTab === "upload"
+                      ? "border-sky-400 text-sky-300 bg-[#172235]"
+                      : "border-transparent text-[#8d9cb5] hover:text-white"
+                  }`}
+                >
+                  <FileUp className="w-3.5 h-3.5" />
+                  大文件并发上传
+                  {uploadJobs.length > 0 && (
+                    <span
+                      className={`px-1.5 py-0.2 rounded-full text-[10.5px] tabular-nums ${
+                        activeUploadCount > 0
+                          ? "bg-emerald-500/25 text-emerald-200"
+                          : "bg-[#1f2a40] text-[#9fb0cc]"
+                      }`}
+                    >
+                      {activeUploadCount > 0 ? activeUploadCount : uploadJobs.length}
+                    </span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("rules")}
+                  className={`px-3 py-2 text-[12.5px] font-medium rounded-t-lg border-b-2 inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                    activeTab === "rules"
+                      ? "border-purple-400 text-purple-300 bg-[#172235]"
+                      : "border-transparent text-[#8d9cb5] hover:text-white"
+                  }`}
+                >
+                  <GitBranch className="w-3.5 h-3.5" />
+                  规则路由
+                  {enabledRulesCount > 0 && (
+                    <span className="px-1.5 py-0.2 rounded-full text-[10.5px] bg-purple-500/25 text-purple-200 tabular-nums">
+                      {enabledRulesCount}
+                    </span>
+                  )}
+                </button>
+              </div>
+
+              {activeTab === "forward_jobs" && (
+                <ForwardJobsPanel
+                  jobs={forwardJobs}
+                  onRefresh={refreshPhase3Jobs}
+                  onNotify={onNotify}
+                />
+              )}
+
+              {activeTab === "upload" && (
+                <UploadPanel
+                  dialogs={dialogs}
+                  jobs={uploadJobs}
+                  defaultThreads={settings.tgThreads || 4}
+                  selectedTargetPeer={uploadTargetPeer}
+                  onChangeTargetPeer={setUploadTargetPeer}
+                  onRefresh={refreshPhase3Jobs}
+                  onNotify={onNotify}
+                />
+              )}
+
+              {activeTab === "rules" && (
+                <RouteRulesPanel
+                  dialogs={dialogs}
+                  rules={settings.tgRouteRules || []}
+                  onSaveRules={async (nextRules) => {
+                    await onSaveSettings({
+                      ...settings,
+                      tgRouteRules: nextRules,
+                    });
+                  }}
+                  onNotify={onNotify}
+                />
+              )}
+
+              {activeTab === "scan" && (
+                <>
               {/* 多维过滤器 */}
               <div className="p-3 border-b border-[#1f293d] bg-[#141b2a] space-y-2.5 shrink-0">
                 <div className="flex flex-wrap items-center gap-1.5">
@@ -902,13 +1113,15 @@ export const TelegramExplorerModal: React.FC<TelegramExplorerModalProps> = ({
                 )}
               </div>
 
-              {/* 可折叠：跨频道 / 收藏夹转发面板 */}
+              {/* 可折叠：跨频道 / 收藏夹断点转发面板 */}
               {showForwardPanel && (
                 <div className="px-4 py-3 border-t border-[#22304a] bg-[#151e30] space-y-2.5 text-[12px] shrink-0">
                   <div className="flex items-center justify-between">
                     <div className="flex items-center gap-2 font-medium text-[#e6edf3]">
                       <Forward className="w-4 h-4 text-sky-400" />
-                      <span>跨频道 / 收藏夹批量转发（已选 {selectedItems.length} 条）</span>
+                      <span>
+                        创建持久化断点转发任务（已选 {selectedItems.length} 条 · 支持暂停/重启续传）
+                      </span>
                     </div>
                     <button
                       type="button"
@@ -921,7 +1134,7 @@ export const TelegramExplorerModal: React.FC<TelegramExplorerModalProps> = ({
 
                   <div className="grid grid-cols-3 gap-2.5">
                     <div>
-                      <label className="block text-[11px] text-[#8fa1be] mb-1">目标对话</label>
+                      <label className="block text-[11px] text-[#8fa1be] mb-1">默认目标对话</label>
                       <select
                         value={forwardTarget}
                         onChange={(e) => setForwardTarget(e.target.value)}
@@ -991,7 +1204,7 @@ export const TelegramExplorerModal: React.FC<TelegramExplorerModalProps> = ({
                       <button
                         type="button"
                         disabled={forwarding || selectedItems.length === 0}
-                        onClick={handleForward}
+                        onClick={handleCreateForwardJob}
                         className="h-8 px-3.5 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-45 text-white font-medium inline-flex items-center gap-1.5 cursor-pointer shrink-0"
                       >
                         {forwarding ? (
@@ -999,25 +1212,68 @@ export const TelegramExplorerModal: React.FC<TelegramExplorerModalProps> = ({
                         ) : (
                           <Forward className="w-3.5 h-3.5" />
                         )}
-                        {forwarding ? "转发中..." : "开始转发"}
+                        {forwarding ? "创建中..." : "加入断点转发"}
                       </button>
                     </div>
+                  </div>
+
+                  {/* 规则路由开关 */}
+                  <div className="flex items-center justify-between pt-1 border-t border-[#1f2c45] text-[11.5px]">
+                    <label className="flex items-center gap-2 text-purple-200 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={useRouteRules}
+                        onChange={(e) => setUseRouteRules(e.target.checked)}
+                        className="accent-purple-500"
+                      />
+                      <GitBranch className="w-3.5 h-3.5 text-purple-400" />
+                      <span>
+                        启用桌面端规则路由（当前已启用 {enabledRulesCount} 条规则，按条件自动分流或跳过）
+                      </span>
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab("rules")}
+                      className="text-purple-300 hover:text-purple-200 underline cursor-pointer"
+                    >
+                      配置路由规则 →
+                    </button>
                   </div>
                 </div>
               )}
 
-              {/* 底部主操作栏：保存路径 + 批量下载 + 导出 + 转发 */}
-              <div className="px-4 py-3 border-t border-[#1f293d] bg-[#141c2b] flex flex-wrap items-center justify-between gap-2.5 shrink-0">
-                <div className="flex items-center gap-1.5 min-w-0 max-w-[280px]">
+              {/* 底部主操作栏：保存路径 + 文件名模板 + 导出 + 转发 + 批量下载 */}
+              <div className="px-4 py-3 border-t border-[#1f293d] bg-[#141c2b] flex flex-wrap items-center justify-between gap-2 shrink-0">
+                <div className="flex items-center gap-1.5 min-w-0">
                   <button
                     type="button"
                     onClick={handlePickSaveDir}
                     title={`保存目录: ${saveDir}`}
-                    className="h-8 px-2.5 rounded-lg bg-[#182235] hover:bg-[#202e47] border border-[#2a3854] text-[11.5px] text-[#c5d0e3] inline-flex items-center gap-1.5 truncate cursor-pointer"
+                    className="h-8 px-2.5 rounded-lg bg-[#182235] hover:bg-[#202e47] border border-[#2a3854] text-[11.5px] text-[#c5d0e3] inline-flex items-center gap-1.5 max-w-[165px] truncate cursor-pointer"
                   >
                     <FolderOpen className="w-3.5 h-3.5 text-sky-400 shrink-0" />
                     <span className="truncate">{saveDir || "默认目录"}</span>
                   </button>
+
+                  <div
+                    className="inline-flex items-center h-8 rounded-lg bg-[#0f141f] border border-[#27344d] px-2 gap-1.5"
+                    title="自定义文件名模板：支持 {name} {stem} {ext} {id} {peer} {date} {time} {type} {dc}"
+                  >
+                    <Tag className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                    <input
+                      type="text"
+                      value={filenameTemplate}
+                      onChange={(e) => setFilenameTemplate(e.target.value)}
+                      onBlur={() => {
+                        const clean = filenameTemplate.trim() || "{name}";
+                        if (clean !== settings.tgFilenameTemplate) {
+                          onSaveSettings({ ...settings, tgFilenameTemplate: clean }).catch(() => {});
+                        }
+                      }}
+                      placeholder="{name}"
+                      className="w-[140px] bg-transparent text-[11.5px] font-mono text-[#dce5f4] placeholder-[#5e6e8a] focus:outline-none"
+                    />
+                  </div>
                 </div>
 
                 <div className="flex items-center gap-2">
@@ -1082,6 +1338,8 @@ export const TelegramExplorerModal: React.FC<TelegramExplorerModalProps> = ({
                   </button>
                 </div>
               </div>
+                </>
+              )}
             </div>
           </div>
         )}

@@ -1,9 +1,10 @@
 use crate::bridge::installer;
 use crate::core::{
     AppSettings, BrowserIntegrationStatus, DownloadTask, GlobalTelemetry, MediaProbeResult,
-    MediaToolchainStatus, TelegramAuthStepResult, TelegramDialogItem, TelegramExportResult,
-    TelegramForwardRequest, TelegramForwardResult, TelegramQrLoginState, TelegramScanFilter,
-    TelegramScanResult, TelegramScannedMedia, TelegramStatus,
+    MediaToolchainStatus, TelegramAuthStepResult, TelegramCreateForwardJobRequest,
+    TelegramDialogItem, TelegramExportResult, TelegramForwardJob, TelegramForwardRequest,
+    TelegramForwardResult, TelegramQrLoginState, TelegramScanFilter, TelegramScanResult,
+    TelegramScannedMedia, TelegramStatus, TelegramUploadJob, TelegramUploadRequest,
 };
 use crate::state::AppState;
 use base64::Engine as _;
@@ -225,9 +226,11 @@ pub async fn tg_enqueue_scanned_items(
     items: Vec<TelegramScannedMedia>,
     save_dir: Option<String>,
     threads: Option<u32>,
+    peer_label: Option<String>,
+    filename_template: Option<String>,
 ) -> Result<Vec<DownloadTask>, String> {
     state
-        .tg_enqueue_scanned_items(items, save_dir, threads)
+        .tg_enqueue_scanned_items(items, save_dir, threads, peer_label, filename_template)
         .await
 }
 
@@ -248,6 +251,80 @@ pub async fn tg_forward_messages(
     request: TelegramForwardRequest,
 ) -> Result<TelegramForwardResult, String> {
     state.tg_forward_messages(request).await
+}
+
+#[tauri::command]
+pub fn tg_list_forward_jobs(state: State<'_, Arc<AppState>>) -> Vec<TelegramForwardJob> {
+    state.tg_list_forward_jobs()
+}
+
+#[tauri::command]
+pub fn tg_create_forward_job(
+    state: State<'_, Arc<AppState>>,
+    request: TelegramCreateForwardJobRequest,
+) -> Result<TelegramForwardJob, String> {
+    state.tg_create_forward_job(request)
+}
+
+#[tauri::command]
+pub fn tg_pause_forward_job(
+    state: State<'_, Arc<AppState>>,
+    job_id: String,
+) -> Result<(), String> {
+    state.tg_pause_forward_job(&job_id)
+}
+
+#[tauri::command]
+pub fn tg_resume_forward_job(
+    state: State<'_, Arc<AppState>>,
+    job_id: String,
+) -> Result<(), String> {
+    state.tg_resume_forward_job(&job_id)
+}
+
+#[tauri::command]
+pub fn tg_delete_forward_job(
+    state: State<'_, Arc<AppState>>,
+    job_id: String,
+) -> Result<(), String> {
+    state.tg_delete_forward_job(&job_id)
+}
+
+#[tauri::command]
+pub fn tg_list_upload_jobs(state: State<'_, Arc<AppState>>) -> Vec<TelegramUploadJob> {
+    state.tg_list_upload_jobs()
+}
+
+#[tauri::command]
+pub fn tg_create_upload_jobs(
+    state: State<'_, Arc<AppState>>,
+    request: TelegramUploadRequest,
+) -> Result<Vec<TelegramUploadJob>, String> {
+    state.tg_create_upload_jobs(request)
+}
+
+#[tauri::command]
+pub fn tg_pause_upload_job(
+    state: State<'_, Arc<AppState>>,
+    job_id: String,
+) -> Result<(), String> {
+    state.tg_pause_upload_job(&job_id)
+}
+
+#[tauri::command]
+pub fn tg_resume_upload_job(
+    state: State<'_, Arc<AppState>>,
+    job_id: String,
+) -> Result<(), String> {
+    state.tg_resume_upload_job(&job_id)
+}
+
+#[tauri::command]
+pub fn tg_delete_upload_job(
+    state: State<'_, Arc<AppState>>,
+    job_id: String,
+) -> Result<(), String> {
+    state.tg_delete_upload_job(&job_id)
 }
 
 #[tauri::command]

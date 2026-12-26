@@ -3,14 +3,15 @@ use crate::core::disk_io::DiskIoEngine;
 use crate::core::rate_limiter::RateLimiter;
 use crate::core::{
     compute_chunk_map, sanitize_filename, AppSettings, DownloadTask, SegmentState, TaskStatus,
-    TelegramAuthStepResult, TelegramDialogItem, TelegramExportResult, TelegramForwardRequest,
-    TelegramForwardResult, TelegramQrLoginState, TelegramScanFilter, TelegramScanResult,
-    TelegramScannedMedia, TelegramStatus,
+    TelegramAuthStepResult, TelegramDialogItem, TelegramExportResult, TelegramForwardJob,
+    TelegramForwardRequest, TelegramForwardResult, TelegramForwardRouteRule, TelegramQrLoginState,
+    TelegramScanFilter, TelegramScanResult, TelegramScannedMedia, TelegramStatus,
+    TelegramUploadJob,
 };
 use crate::db::Database;
 use base64::Engine as _;
 use grammers_client::client::{LoginToken, PasswordToken};
-use grammers_client::media::{Downloadable, Media};
+use grammers_client::media::{Downloadable, Media, Uploaded};
 use grammers_client::message::{InputMessage, Message};
 use grammers_client::peer::Peer;
 use grammers_client::Client;
@@ -25,16 +26,21 @@ use qrcode::QrCode;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::io::AsyncWriteExt;
+use std::task::{Context as TaskContext, Poll};
+use tokio::io::{AsyncRead, AsyncWriteExt, ReadBuf};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tokio::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
-/// Telegram `upload.getFile` 对齐块大小（512KB，所有 DC 稳定支持的最高效对齐粒度）
+/// Telegram `upload.getFile` / `saveBigFilePart` 对齐块大小（512KB）
 pub const TG_CHUNK_SIZE: u64 = 512 * 1024;
+/// MTProto 协议大文件阈值（超过 10MB 使用 `upload.saveBigFilePart` 并发分块上传）
+pub const TG_BIG_FILE_THRESHOLD: u64 = 10 * 1024 * 1024;
 const FILE_MIGRATE_ERROR: i32 = 303;
 
 #[derive(Serialize, Deserialize)]
@@ -656,22 +662,26 @@ pub struct ResolvedTgMedia {
     pub peer_ref: PeerRef,
     pub message_id: i32,
     pub filename: String,
+    pub media_type: String,
+    pub date: i64,
+    pub peer_label: String,
     pub total_size: u64,
     pub dc_id: i32,
     pub location: tl::enums::InputFileLocation,
 }
 
-/// 阶段 1 纯 Rust Telegram MTProto 引擎：
-/// - 扫码登录（`auth.exportLoginToken` + SVG 二维码）+ 手机号验证码 / 2FA 登录
-/// - SOCKS5 代理支持
-/// - 多 DC 并发连接池（`TgRuntime`）+ Takeout 防限流 + 自动跨 DC 授权
-/// - 公开/私有/受限频道解析 + `FILE_REFERENCE_EXPIRED` 自动刷新 + 512KB 多线程分片直通 `BufferPool` & `DiskIoEngine`
+/// 纯 Rust Telegram MTProto 引擎（阶段 1–3）：
+/// - 扫码/手机号/2FA 登录 + SOCKS5 代理 + 多 DC 并发池 + Takeout 防限流
+/// - 公开/私有/受限频道/收藏夹下载 + 512KB 多线程分片直通 `BufferPool` & `DiskIoEngine`
+/// - 对话列表浏览 + 多维媒体扫描过滤 + 多格式批量导出
+/// - 断点转发持久化 + 规则路由自动分流 + 512KB 多连接并发大文件上传 + 自定义文件名模板
 pub struct TgEngine {
     session: Arc<TgSessionStore>,
     runtime: AsyncMutex<Option<Arc<TgRuntime>>>,
     pending_phone_token: AsyncMutex<Option<LoginToken>>,
     pending_password_token: AsyncMutex<Option<PasswordToken>>,
     download_semaphore: Arc<Semaphore>,
+    upload_semaphore: Arc<Semaphore>,
     buffer_pool: BufferPool,
     rate_limiter: RateLimiter,
     db: Database,
@@ -690,6 +700,7 @@ impl TgEngine {
             pending_phone_token: AsyncMutex::new(None),
             pending_password_token: AsyncMutex::new(None),
             download_semaphore: Arc::new(Semaphore::new(3)),
+            upload_semaphore: Arc::new(Semaphore::new(2)),
             buffer_pool,
             rate_limiter,
             db,
@@ -1380,6 +1391,861 @@ impl TgEngine {
         }
 
         Ok(report)
+    }
+
+    /// 执行或断点续传一个 SQLite 持久化的转发任务（支持规则路由分流、受限频道降级重传、随时暂停与恢复）
+    pub async fn run_forward_job(
+        &self,
+        job_id: String,
+        settings: AppSettings,
+        jobs: Arc<Mutex<HashMap<String, TelegramForwardJob>>>,
+        cancel: CancellationToken,
+    ) {
+        let initial_job = {
+            let mut guard = jobs.lock().unwrap();
+            let Some(j) = guard.get_mut(&job_id) else {
+                return;
+            };
+            j.status = "running".to_string();
+            j.last_error = None;
+            j.updated_at = chrono::Utc::now().timestamp();
+            let cloned = j.clone();
+            let _ = self.db.upsert_tg_forward_job(&cloned);
+            cloned
+        };
+
+        let rt = match self.ensure_runtime(&settings).await {
+            Ok(r) => r,
+            Err(e) => {
+                self.finish_forward_job(&jobs, &job_id, "error", Some(e));
+                return;
+            }
+        };
+        if !rt.client.is_authorized().await.unwrap_or(false) {
+            self.finish_forward_job(
+                &jobs,
+                &job_id,
+                "error",
+                Some("Telegram 尚未登录，请先扫码或手机号登录".to_string()),
+            );
+            return;
+        }
+
+        let source_ref = match self
+            .resolve_peer_ref(&rt.client, &TgPeerTarget::DialogId(initial_job.source_peer_id))
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                self.finish_forward_job(&jobs, &job_id, "error", Some(e));
+                return;
+            }
+        };
+
+        let done_set: HashSet<i32> = initial_job
+            .completed_ids
+            .iter()
+            .chain(initial_job.skipped_ids.iter())
+            .copied()
+            .collect();
+        let pending_ids: Vec<i32> = initial_job
+            .message_ids
+            .iter()
+            .copied()
+            .filter(|id| !done_set.contains(id))
+            .collect();
+
+        if pending_ids.is_empty() {
+            self.finish_forward_job(&jobs, &job_id, "completed", None);
+            return;
+        }
+
+        // 重试时先清理本轮待重跑的 failed_ids
+        {
+            let pending_set: HashSet<i32> = pending_ids.iter().copied().collect();
+            let mut guard = jobs.lock().unwrap();
+            if let Some(j) = guard.get_mut(&job_id) {
+                j.failed_ids.retain(|id| !pending_set.contains(id));
+                let _ = self.db.upsert_tg_forward_job(j);
+            }
+        }
+
+        let mode = initial_job.mode.trim().to_ascii_lowercase();
+        let drop_author = initial_job.drop_author || mode == "clone";
+        let drop_caption = initial_job.drop_caption;
+        let use_rules = initial_job.use_route_rules && !initial_job.route_rules.is_empty();
+        let home_dc = self.session.home_dc_sync();
+        let bot_api_id = source_ref.id.bot_api_dialog_id_unchecked();
+        let bare_id = source_ref.id.bare_id_unchecked();
+        let mut target_ref_cache: HashMap<String, PeerRef> = HashMap::new();
+
+        for chunk in pending_ids.chunks(10) {
+            if cancel.is_cancelled() {
+                self.finish_forward_job(&jobs, &job_id, "paused", None);
+                return;
+            }
+
+            // 1. 按规则路由将本批次消息分桶（或跳过）
+            let mut buckets: HashMap<String, Vec<(i32, bool)>> = HashMap::new();
+            let mut batch_skipped: Vec<i32> = Vec::new();
+
+            if use_rules {
+                match rt.client.get_messages_by_id(source_ref, chunk).await {
+                    Ok(msg_opts) => {
+                        for (idx, msg_opt) in msg_opts.into_iter().enumerate() {
+                            let mid = chunk[idx];
+                            let Some(msg) = msg_opt else {
+                                buckets
+                                    .entry(initial_job.target_peer.clone())
+                                    .or_default()
+                                    .push((mid, false));
+                                continue;
+                            };
+                            let probe_item = extract_scanned_media(
+                                &msg,
+                                source_ref.id,
+                                bot_api_id,
+                                bare_id,
+                                None,
+                                false,
+                                home_dc,
+                            )
+                            .unwrap_or_else(|| TelegramScannedMedia {
+                                canonical_url: format!("tg://peer/{bot_api_id}/{mid}"),
+                                peer_id: bot_api_id,
+                                msg_id: mid,
+                                date: msg.date().as_second(),
+                                media_type: "text".to_string(),
+                                filename: String::new(),
+                                ext: String::new(),
+                                mime_type: None,
+                                size: 0,
+                                dc_id: home_dc,
+                                caption: msg.text().to_string(),
+                                grouped_id: msg.grouped_id(),
+                                restricted: false,
+                            });
+
+                            match evaluate_route_rules(
+                                &probe_item,
+                                &initial_job.route_rules,
+                                &initial_job.target_peer,
+                            ) {
+                                RouteDecision::Skip => batch_skipped.push(mid),
+                                RouteDecision::Forward {
+                                    target_peer,
+                                    matched_rule,
+                                } => {
+                                    buckets
+                                        .entry(target_peer)
+                                        .or_default()
+                                        .push((mid, matched_rule));
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        for &mid in chunk {
+                            buckets
+                                .entry(initial_job.target_peer.clone())
+                                .or_default()
+                                .push((mid, false));
+                        }
+                    }
+                }
+            } else {
+                for &mid in chunk {
+                    buckets
+                        .entry(initial_job.target_peer.clone())
+                        .or_default()
+                        .push((mid, false));
+                }
+            }
+
+            if !batch_skipped.is_empty() {
+                let mut guard = jobs.lock().unwrap();
+                if let Some(j) = guard.get_mut(&job_id) {
+                    for id in &batch_skipped {
+                        if !j.skipped_ids.contains(id) {
+                            j.skipped_ids.push(*id);
+                        }
+                    }
+                    j.updated_at = chrono::Utc::now().timestamp();
+                    let _ = self.db.upsert_tg_forward_job(j);
+                }
+            }
+
+            // 2. 逐个目标桶执行转发并即时落盘检查点
+            for (target_spec_str, entries) in buckets {
+                if cancel.is_cancelled() {
+                    self.finish_forward_job(&jobs, &job_id, "paused", None);
+                    return;
+                }
+
+                let ids: Vec<i32> = entries.iter().map(|(id, _)| *id).collect();
+                let routed_hits = entries.iter().filter(|(_, matched)| *matched).count();
+
+                let target_ref = if let Some(cached) = target_ref_cache.get(&target_spec_str) {
+                    *cached
+                } else {
+                    match parse_peer_spec(&target_spec_str) {
+                        Ok(parsed) => match self.resolve_peer_ref(&rt.client, &parsed).await {
+                            Ok(r) => {
+                                target_ref_cache.insert(target_spec_str.clone(), r);
+                                r
+                            }
+                            Err(e) => {
+                                self.record_forward_checkpoint(
+                                    &jobs,
+                                    &job_id,
+                                    &[],
+                                    &ids,
+                                    0,
+                                    0,
+                                    0,
+                                    vec![format!("解析目标 {target_spec_str} 失败: {e}")],
+                                );
+                                continue;
+                            }
+                        },
+                        Err(e) => {
+                            self.record_forward_checkpoint(
+                                &jobs,
+                                &job_id,
+                                &[],
+                                &ids,
+                                0,
+                                0,
+                                0,
+                                vec![format!("目标格式无效 ({target_spec_str}): {e}")],
+                            );
+                            continue;
+                        }
+                    }
+                };
+
+                if mode == "reupload" {
+                    let mut sub = TelegramForwardResult {
+                        total: ids.len(),
+                        succeeded: 0,
+                        direct_count: 0,
+                        reuploaded_count: 0,
+                        failed: 0,
+                        errors: Vec::new(),
+                    };
+                    self.reupload_batch(
+                        &rt,
+                        &settings,
+                        source_ref,
+                        target_ref,
+                        &ids,
+                        drop_caption,
+                        &mut sub,
+                    )
+                    .await;
+                    let (ok_ids, fail_ids) = if sub.failed == 0 {
+                        (ids.as_slice(), &[][..])
+                    } else if sub.succeeded == 0 {
+                        (&[][..], ids.as_slice())
+                    } else {
+                        (&ids[..sub.succeeded.min(ids.len())], &ids[sub.succeeded.min(ids.len())..])
+                    };
+                    self.record_forward_checkpoint(
+                        &jobs,
+                        &job_id,
+                        ok_ids,
+                        fail_ids,
+                        0,
+                        sub.reuploaded_count,
+                        if sub.succeeded > 0 { routed_hits.min(sub.succeeded) } else { 0 },
+                        sub.errors,
+                    );
+                    continue;
+                }
+
+                let random_ids: Vec<i64> = ids
+                    .iter()
+                    .map(|_| uuid::Uuid::new_v4().as_u128() as i64)
+                    .collect();
+
+                let fwd_req = tl::functions::messages::ForwardMessages {
+                    silent: false,
+                    background: false,
+                    with_my_score: false,
+                    drop_author,
+                    drop_media_captions: drop_caption,
+                    noforwards: false,
+                    allow_paid_floodskip: false,
+                    from_peer: source_ref.into(),
+                    id: ids.clone(),
+                    random_id: random_ids,
+                    to_peer: target_ref.into(),
+                    top_msg_id: None,
+                    reply_to: None,
+                    schedule_date: None,
+                    schedule_repeat_period: None,
+                    send_as: None,
+                    quick_reply_shortcut: None,
+                    effect: None,
+                    video_timestamp: None,
+                    allow_paid_stars: None,
+                    suggested_post: None,
+                    from_ephemeral: false,
+                };
+
+                match rt.client.invoke(&fwd_req).await {
+                    Ok(_) => {
+                        self.record_forward_checkpoint(
+                            &jobs,
+                            &job_id,
+                            &ids,
+                            &[],
+                            ids.len(),
+                            0,
+                            routed_hits,
+                            Vec::new(),
+                        );
+                    }
+                    Err(InvocationError::Rpc(err))
+                        if mode == "auto"
+                            && (err.name.contains("FORWARDS_RESTRICTED")
+                                || err.name.contains("PROTECTED")
+                                || err.name == "MESSAGE_ID_INVALID") =>
+                    {
+                        let mut sub = TelegramForwardResult {
+                            total: ids.len(),
+                            succeeded: 0,
+                            direct_count: 0,
+                            reuploaded_count: 0,
+                            failed: 0,
+                            errors: Vec::new(),
+                        };
+                        self.reupload_batch(
+                            &rt,
+                            &settings,
+                            source_ref,
+                            target_ref,
+                            &ids,
+                            drop_caption,
+                            &mut sub,
+                        )
+                        .await;
+                        let split = sub.succeeded.min(ids.len());
+                        self.record_forward_checkpoint(
+                            &jobs,
+                            &job_id,
+                            &ids[..split],
+                            &ids[split..],
+                            0,
+                            sub.reuploaded_count,
+                            routed_hits.min(split),
+                            sub.errors,
+                        );
+                    }
+                    Err(InvocationError::Rpc(err)) if err.name == "FLOOD_WAIT" => {
+                        let wait = err.value.unwrap_or(5).min(30) as u64;
+                        tokio::select! {
+                            _ = cancel.cancelled() => {
+                                self.finish_forward_job(&jobs, &job_id, "paused", None);
+                                return;
+                            }
+                            _ = tokio::time::sleep(Duration::from_secs(wait)) => {}
+                        }
+                        match rt.client.invoke(&fwd_req).await {
+                            Ok(_) => {
+                                self.record_forward_checkpoint(
+                                    &jobs,
+                                    &job_id,
+                                    &ids,
+                                    &[],
+                                    ids.len(),
+                                    0,
+                                    routed_hits,
+                                    Vec::new(),
+                                );
+                            }
+                            Err(e2) => {
+                                self.record_forward_checkpoint(
+                                    &jobs,
+                                    &job_id,
+                                    &[],
+                                    &ids,
+                                    0,
+                                    0,
+                                    0,
+                                    vec![format!("转发批次失败: {e2}")],
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        self.record_forward_checkpoint(
+                            &jobs,
+                            &job_id,
+                            &[],
+                            &ids,
+                            0,
+                            0,
+                            0,
+                            vec![format!("转发失败: {e}")],
+                        );
+                    }
+                }
+            }
+        }
+
+        let final_status = {
+            let guard = jobs.lock().unwrap();
+            if let Some(j) = guard.get(&job_id) {
+                if !j.failed_ids.is_empty() && j.completed_ids.is_empty() && j.skipped_ids.is_empty() {
+                    "error"
+                } else {
+                    "completed"
+                }
+            } else {
+                "completed"
+            }
+        };
+        self.finish_forward_job(&jobs, &job_id, final_status, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_forward_checkpoint(
+        &self,
+        jobs: &Arc<Mutex<HashMap<String, TelegramForwardJob>>>,
+        job_id: &str,
+        ok_ids: &[i32],
+        fail_ids: &[i32],
+        direct_inc: usize,
+        reupload_inc: usize,
+        routed_inc: usize,
+        new_errors: Vec<String>,
+    ) {
+        let mut guard = jobs.lock().unwrap();
+        if let Some(j) = guard.get_mut(job_id) {
+            for id in ok_ids {
+                if !j.completed_ids.contains(id) {
+                    j.completed_ids.push(*id);
+                }
+                j.failed_ids.retain(|f| f != id);
+            }
+            for id in fail_ids {
+                if !j.failed_ids.contains(id) && !j.completed_ids.contains(id) {
+                    j.failed_ids.push(*id);
+                }
+            }
+            j.direct_count += direct_inc;
+            j.reuploaded_count += reupload_inc;
+            j.routed_count += routed_inc;
+            for err in new_errors {
+                if j.errors.len() < 30 {
+                    j.errors.push(err);
+                }
+            }
+            j.updated_at = chrono::Utc::now().timestamp();
+            let _ = self.db.upsert_tg_forward_job(j);
+        }
+    }
+
+    fn finish_forward_job(
+        &self,
+        jobs: &Arc<Mutex<HashMap<String, TelegramForwardJob>>>,
+        job_id: &str,
+        status: &str,
+        error: Option<String>,
+    ) {
+        let mut guard = jobs.lock().unwrap();
+        if let Some(j) = guard.get_mut(job_id) {
+            j.status = status.to_string();
+            j.last_error = error;
+            j.updated_at = chrono::Utc::now().timestamp();
+            let _ = self.db.upsert_tg_forward_job(j);
+        }
+    }
+
+    /// 并发上传本地大文件至 Telegram 频道 / 收藏夹（>10MB 使用多连接池并行 512KB `saveBigFilePart`，≤10MB 使用带进度计数 `upload_stream`）
+    pub async fn run_upload_job(
+        &self,
+        job_id: String,
+        settings: AppSettings,
+        jobs: Arc<Mutex<HashMap<String, TelegramUploadJob>>>,
+        cancel: CancellationToken,
+    ) {
+        let _permit = tokio::select! {
+            _ = cancel.cancelled() => {
+                self.finish_upload_job(&jobs, &job_id, "paused", None, None);
+                return;
+            }
+            res = self.upload_semaphore.clone().acquire_owned() => {
+                match res {
+                    Ok(p) => p,
+                    Err(_) => return,
+                }
+            }
+        };
+
+        let job = {
+            let mut guard = jobs.lock().unwrap();
+            let Some(j) = guard.get_mut(&job_id) else {
+                return;
+            };
+            j.status = "uploading".to_string();
+            j.error_message = None;
+            j.uploaded_bytes = 0;
+            j.upload_speed = 0;
+            j.updated_at = chrono::Utc::now().timestamp();
+            let cloned = j.clone();
+            let _ = self.db.upsert_tg_upload_job(&cloned);
+            cloned
+        };
+
+        let meta = match tokio::fs::metadata(&job.file_path).await {
+            Ok(m) if m.is_file() => m,
+            Ok(_) => {
+                self.finish_upload_job(
+                    &jobs,
+                    &job_id,
+                    "error",
+                    Some("所选路径不是普通文件".to_string()),
+                    None,
+                );
+                return;
+            }
+            Err(e) => {
+                self.finish_upload_job(
+                    &jobs,
+                    &job_id,
+                    "error",
+                    Some(format!("读取本地文件失败: {e}")),
+                    None,
+                );
+                return;
+            }
+        };
+        let file_size = meta.len();
+        if file_size == 0 {
+            self.finish_upload_job(
+                &jobs,
+                &job_id,
+                "error",
+                Some("不支持上传 0 字节空文件".to_string()),
+                None,
+            );
+            return;
+        }
+
+        let rt = match self.ensure_runtime(&settings).await {
+            Ok(r) => r,
+            Err(e) => {
+                self.finish_upload_job(&jobs, &job_id, "error", Some(e), None);
+                return;
+            }
+        };
+        if !rt.client.is_authorized().await.unwrap_or(false) {
+            self.finish_upload_job(
+                &jobs,
+                &job_id,
+                "error",
+                Some("Telegram 尚未登录，请先扫码或手机号登录".to_string()),
+                None,
+            );
+            return;
+        }
+
+        let target_spec = match parse_peer_spec(&job.target_peer) {
+            Ok(s) => s,
+            Err(e) => {
+                self.finish_upload_job(&jobs, &job_id, "error", Some(e), None);
+                return;
+            }
+        };
+        let target_ref = match self.resolve_peer_ref(&rt.client, &target_spec).await {
+            Ok(r) => r,
+            Err(e) => {
+                self.finish_upload_job(&jobs, &job_id, "error", Some(e), None);
+                return;
+            }
+        };
+
+        let uploaded_total = Arc::new(AtomicU64::new(0));
+        let window_bytes = Arc::new(AtomicU64::new(0));
+        let monitor_cancel = cancel.child_token();
+
+        let monitor_handle = {
+            let jobs = jobs.clone();
+            let job_id = job_id.clone();
+            let uploaded_total = uploaded_total.clone();
+            let window_bytes = window_bytes.clone();
+            let tok = monitor_cancel.clone();
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_secs(1));
+                loop {
+                    tokio::select! {
+                        _ = tok.cancelled() => break,
+                        _ = ticker.tick() => {
+                            let bps = window_bytes.swap(0, Ordering::Relaxed);
+                            let done = uploaded_total.load(Ordering::Relaxed).min(file_size);
+                            let mut guard = jobs.lock().unwrap();
+                            if let Some(j) = guard.get_mut(&job_id) {
+                                j.file_size = file_size;
+                                j.uploaded_bytes = done;
+                                j.upload_speed = bps;
+                                j.updated_at = chrono::Utc::now().timestamp();
+                            }
+                        }
+                    }
+                }
+            })
+        };
+
+        let upload_res: Result<Uploaded, String> = if file_size > TG_BIG_FILE_THRESHOLD {
+            self.upload_big_file_concurrent(
+                &rt,
+                PathBuf::from(&job.file_path),
+                job.filename.clone(),
+                file_size,
+                job.threads.clamp(1, 8),
+                uploaded_total.clone(),
+                window_bytes.clone(),
+                cancel.clone(),
+            )
+            .await
+        } else {
+            match tokio::fs::File::open(&job.file_path).await {
+                Ok(file) => {
+                    let mut reader = CountingCancelReader {
+                        inner: file,
+                        uploaded_total: uploaded_total.clone(),
+                        window_bytes: window_bytes.clone(),
+                        cancel: cancel.clone(),
+                    };
+                    rt.client
+                        .upload_stream(&mut reader, file_size as usize, job.filename.clone())
+                        .await
+                        .map_err(|e| format!("上传文件失败: {e}"))
+                }
+                Err(e) => Err(format!("打开本地文件失败: {e}")),
+            }
+        };
+
+        monitor_cancel.cancel();
+        let _ = monitor_handle.await;
+
+        if cancel.is_cancelled() {
+            self.finish_upload_job(
+                &jobs,
+                &job_id,
+                "paused",
+                None,
+                Some(uploaded_total.load(Ordering::Relaxed)),
+            );
+            return;
+        }
+
+        let uploaded = match upload_res {
+            Ok(u) => u,
+            Err(e) => {
+                self.finish_upload_job(
+                    &jobs,
+                    &job_id,
+                    "error",
+                    Some(e),
+                    Some(uploaded_total.load(Ordering::Relaxed)),
+                );
+                return;
+            }
+        };
+
+        let mut out_msg = InputMessage::new();
+        if !job.caption.trim().is_empty() {
+            out_msg = out_msg.text(job.caption.trim());
+        }
+        out_msg = if job.as_photo {
+            out_msg.photo(uploaded)
+        } else {
+            let mut m = out_msg.document(uploaded);
+            if let Some(mime) = guess_mime_from_path(Path::new(&job.file_path)) {
+                m = m.mime_type(mime);
+            }
+            m
+        };
+
+        match rt.client.send_message(target_ref, out_msg).await {
+            Ok(_) => {
+                self.finish_upload_job(&jobs, &job_id, "completed", None, Some(file_size));
+            }
+            Err(e) => {
+                self.finish_upload_job(
+                    &jobs,
+                    &job_id,
+                    "error",
+                    Some(format!("文件已上传但发送消息失败: {e}")),
+                    Some(file_size),
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn upload_big_file_concurrent(
+        &self,
+        rt: &Arc<TgRuntime>,
+        file_path: PathBuf,
+        filename: String,
+        file_size: u64,
+        threads: u32,
+        uploaded_total: Arc<AtomicU64>,
+        window_bytes: Arc<AtomicU64>,
+        cancel: CancellationToken,
+    ) -> Result<Uploaded, String> {
+        let total_parts = file_size.div_ceil(TG_CHUNK_SIZE) as i32;
+        if total_parts <= 0 {
+            return Err("文件分片数无效".to_string());
+        }
+
+        let file_id = uuid::Uuid::new_v4().as_u128() as i64;
+        let home_dc = self.session.home_dc_sync();
+        let next_part = Arc::new(AtomicI32::new(0));
+        let fatal_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let worker_count = (threads.clamp(1, 8) as i32).min(total_parts);
+
+        let mut handles = Vec::with_capacity(worker_count as usize);
+        for _ in 0..worker_count {
+            let sender = rt.next_worker_handle();
+            let path = file_path.clone();
+            let next_part = next_part.clone();
+            let uploaded_total = uploaded_total.clone();
+            let window_bytes = window_bytes.clone();
+            let limiter = self.rate_limiter.clone();
+            let cancel = cancel.clone();
+            let fatal_err = fatal_err.clone();
+
+            handles.push(tokio::spawn(async move {
+                loop {
+                    if cancel.is_cancelled() || fatal_err.lock().unwrap().is_some() {
+                        break;
+                    }
+                    let part = next_part.fetch_add(1, Ordering::Relaxed);
+                    if part >= total_parts {
+                        break;
+                    }
+
+                    let offset = (part as u64) * TG_CHUNK_SIZE;
+                    let expected_len = (file_size - offset).min(TG_CHUNK_SIZE) as usize;
+                    let p_clone = path.clone();
+
+                    let chunk_bytes = match tokio::task::spawn_blocking(move || {
+                        let mut f = std::fs::File::open(&p_clone)?;
+                        f.seek(SeekFrom::Start(offset))?;
+                        let mut buf = vec![0u8; expected_len];
+                        f.read_exact(&mut buf)?;
+                        Ok::<Vec<u8>, std::io::Error>(buf)
+                    })
+                    .await
+                    {
+                        Ok(Ok(b)) => b,
+                        Ok(Err(e)) => {
+                            *fatal_err.lock().unwrap() = Some(format!("读取分片 #{part} 失败: {e}"));
+                            break;
+                        }
+                        Err(e) => {
+                            *fatal_err.lock().unwrap() = Some(format!("读取线程异常: {e}"));
+                            break;
+                        }
+                    };
+
+                    limiter.upload.acquire(chunk_bytes.len()).await;
+
+                    let mut attempts = 0u32;
+                    loop {
+                        if cancel.is_cancelled() {
+                            break;
+                        }
+                        let req = tl::functions::upload::SaveBigFilePart {
+                            file_id,
+                            file_part: part,
+                            file_total_parts: total_parts,
+                            bytes: chunk_bytes.clone(),
+                        };
+                        match sender.invoke_in_dc(home_dc, &req).await {
+                            Ok(true) => {
+                                uploaded_total
+                                    .fetch_add(chunk_bytes.len() as u64, Ordering::Relaxed);
+                                window_bytes
+                                    .fetch_add(chunk_bytes.len() as u64, Ordering::Relaxed);
+                                break;
+                            }
+                            Ok(false) => {
+                                attempts += 1;
+                                if attempts >= 3 {
+                                    *fatal_err.lock().unwrap() =
+                                        Some(format!("Telegram 拒绝写入分片 #{part}"));
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(400)).await;
+                            }
+                            Err(InvocationError::Rpc(err)) if err.name == "FLOOD_WAIT" => {
+                                let wait = err.value.unwrap_or(3).min(30) as u64;
+                                tokio::select! {
+                                    _ = cancel.cancelled() => break,
+                                    _ = tokio::time::sleep(Duration::from_secs(wait)) => {}
+                                }
+                            }
+                            Err(e) => {
+                                attempts += 1;
+                                if attempts >= 3 {
+                                    *fatal_err.lock().unwrap() =
+                                        Some(format!("上传分片 #{part} 失败: {e}"));
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(500)).await;
+                            }
+                        }
+                    }
+                }
+            }));
+        }
+
+        for h in handles {
+            let _ = h.await;
+        }
+
+        if cancel.is_cancelled() {
+            return Err("上传已暂停".to_string());
+        }
+        if let Some(err) = fatal_err.lock().unwrap().take() {
+            return Err(err);
+        }
+
+        Ok(Uploaded::from_raw(
+            tl::types::InputFileBig {
+                id: file_id,
+                parts: total_parts,
+                name: filename,
+            }
+            .into(),
+        ))
+    }
+
+    fn finish_upload_job(
+        &self,
+        jobs: &Arc<Mutex<HashMap<String, TelegramUploadJob>>>,
+        job_id: &str,
+        status: &str,
+        error: Option<String>,
+        uploaded_override: Option<u64>,
+    ) {
+        let mut guard = jobs.lock().unwrap();
+        if let Some(j) = guard.get_mut(job_id) {
+            j.status = status.to_string();
+            j.upload_speed = 0;
+            j.error_message = error;
+            if let Some(done) = uploaded_override {
+                j.uploaded_bytes = done.min(j.file_size);
+            }
+            j.updated_at = chrono::Utc::now().timestamp();
+            let _ = self.db.upsert_tg_upload_job(j);
+        }
     }
 
     async fn reupload_batch(
@@ -2404,12 +3270,21 @@ fn extract_media_from_message(
     let total_size = media.size().unwrap_or(0) as u64;
     let dc_id = media.dc_id().unwrap_or(home_dc);
     let filename = infer_media_filename(&media, msg.id());
+    let media_type = classify_media_kind(&media)
+        .map(|(k, _)| k.to_string())
+        .unwrap_or_else(|| "document".to_string());
+    let date = msg.date().as_second();
 
-    let canonical_url = match peer {
-        TgPeerTarget::Username(u) => format!("https://t.me/{u}/{}", msg.id()),
-        TgPeerTarget::PrivateChannel(cid) => format!("https://t.me/c/{cid}/{}", msg.id()),
-        TgPeerTarget::DialogId(id) => format!("tg://peer/{id}/{}", msg.id()),
-        TgPeerTarget::SelfUser => format!("tg://peer/me/{}", msg.id()),
+    let (canonical_url, peer_label) = match peer {
+        TgPeerTarget::Username(u) => (format!("https://t.me/{u}/{}", msg.id()), u.clone()),
+        TgPeerTarget::PrivateChannel(cid) => {
+            (format!("https://t.me/c/{cid}/{}", msg.id()), format!("c_{cid}"))
+        }
+        TgPeerTarget::DialogId(id) => (
+            format!("tg://peer/{id}/{}", msg.id()),
+            format!("peer_{}", id.abs()),
+        ),
+        TgPeerTarget::SelfUser => (format!("tg://peer/me/{}", msg.id()), "saved".to_string()),
     };
 
     Some(ResolvedTgMedia {
@@ -2417,10 +3292,161 @@ fn extract_media_from_message(
         peer_ref,
         message_id: msg.id(),
         filename,
+        media_type,
+        date,
+        peer_label,
         total_size,
         dc_id,
         location,
     })
+}
+
+/// 小文件（≤ 10MB）流式上传计数与取消包装器
+struct CountingCancelReader {
+    inner: tokio::fs::File,
+    uploaded_total: Arc<AtomicU64>,
+    window_bytes: Arc<AtomicU64>,
+    cancel: CancellationToken,
+}
+
+impl AsyncRead for CountingCancelReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if self.cancel.is_cancelled() {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "上传已暂停",
+            )));
+        }
+        let before = buf.filled().len();
+        let res = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &res {
+            let delta = buf.filled().len().saturating_sub(before) as u64;
+            if delta > 0 {
+                self.uploaded_total.fetch_add(delta, Ordering::Relaxed);
+                self.window_bytes.fetch_add(delta, Ordering::Relaxed);
+            }
+        }
+        res
+    }
+}
+
+/// 自定义文件名模板上下文
+pub struct TgFilenameContext<'a> {
+    pub filename: &'a str,
+    pub msg_id: i32,
+    pub peer_label: &'a str,
+    pub media_type: &'a str,
+    pub dc_id: i32,
+    pub date_ts: i64,
+}
+
+/// 根据模板渲染 Telegram 下载文件名：
+/// 支持占位符 `{name}`、`{stem}`、`{ext}`、`{id}`、`{peer}`、`{date}`、`{time}`、`{type}`、`{dc}`
+pub fn render_tg_filename_template(template: &str, ctx: &TgFilenameContext<'_>) -> String {
+    let orig_clean = sanitize_filename(ctx.filename);
+    let tpl = template.trim();
+    if tpl.is_empty() || tpl == "{name}" {
+        return orig_clean;
+    }
+
+    let orig_path = Path::new(&orig_clean);
+    let orig_ext = orig_path
+        .extension()
+        .map(|e| e.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let orig_stem = orig_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| orig_clean.clone());
+
+    let dt = chrono::DateTime::<chrono::Utc>::from_timestamp(ctx.date_ts, 0)
+        .unwrap_or_else(chrono::Utc::now);
+    let date_str = dt.format("%Y-%m-%d").to_string();
+    let time_str = dt.format("%H-%M-%S").to_string();
+    let safe_peer = sanitize_filename(if ctx.peer_label.trim().is_empty() {
+        "telegram"
+    } else {
+        ctx.peer_label
+    });
+
+    let rendered = tpl
+        .replace("{name}", &orig_clean)
+        .replace("{stem}", &orig_stem)
+        .replace("{ext}", &orig_ext)
+        .replace("{id}", &ctx.msg_id.to_string())
+        .replace("{peer}", &safe_peer)
+        .replace("{date}", &date_str)
+        .replace("{time}", &time_str)
+        .replace("{type}", ctx.media_type)
+        .replace("{dc}", &format!("DC{}", ctx.dc_id.max(1)));
+
+    let mut final_name = sanitize_filename(&rendered);
+    // 若模板未显式包含扩展名且原文件有扩展名，自动补全扩展名避免失去文件关联
+    if !orig_ext.is_empty() {
+        let suffix = format!(".{}", orig_ext.to_ascii_lowercase());
+        if !final_name.to_ascii_lowercase().ends_with(&suffix) {
+            final_name.push('.');
+            final_name.push_str(&orig_ext);
+        }
+    }
+    final_name
+}
+
+/// 规则路由求值结果
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RouteDecision {
+    Forward {
+        target_peer: String,
+        matched_rule: bool,
+    },
+    Skip,
+}
+
+/// 纯函数：按顺序匹配启用的规则路由，首条命中生效；无命中则回退默认目标
+pub fn evaluate_route_rules(
+    item: &TelegramScannedMedia,
+    rules: &[TelegramForwardRouteRule],
+    default_target: &str,
+) -> RouteDecision {
+    for rule in rules {
+        if !rule.enabled {
+            continue;
+        }
+        let filter = TelegramScanFilter {
+            peer_id: None,
+            chat_input: None,
+            media_types: rule.media_types.clone(),
+            keyword: rule.keyword.clone(),
+            extensions: rule.extensions.clone(),
+            min_size_bytes: rule.min_size_bytes,
+            max_size_bytes: rule.max_size_bytes,
+            date_from: None,
+            date_to: None,
+            limit: None,
+            offset_id: None,
+        };
+        if matches_scan_filter(item, &filter) {
+            if rule.action.eq_ignore_ascii_case("skip") {
+                return RouteDecision::Skip;
+            }
+            let target = rule.target_peer.trim();
+            if !target.is_empty() {
+                return RouteDecision::Forward {
+                    target_peer: target.to_string(),
+                    matched_rule: true,
+                };
+            }
+        }
+    }
+
+    RouteDecision::Forward {
+        target_peer: default_target.to_string(),
+        matched_rule: false,
+    }
 }
 
 fn infer_media_filename(media: &Media, msg_id: i32) -> String {
@@ -2671,6 +3697,44 @@ fn fallback_doc_name(msg_id: i32, mime: Option<&str>) -> String {
     format!("tg_media_{msg_id}.{ext}")
 }
 
+fn guess_mime_from_path(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_string_lossy().to_ascii_lowercase();
+    match ext.as_str() {
+        "mp4" | "m4v" => Some("video/mp4"),
+        "mkv" => Some("video/x-matroska"),
+        "webm" => Some("video/webm"),
+        "mov" => Some("video/quicktime"),
+        "avi" => Some("video/x-msvideo"),
+        "flv" => Some("video/x-flv"),
+        "ts" => Some("video/mp2t"),
+        "mp3" => Some("audio/mpeg"),
+        "flac" => Some("audio/flac"),
+        "wav" => Some("audio/wav"),
+        "ogg" | "opus" => Some("audio/ogg"),
+        "m4a" | "aac" => Some("audio/mp4"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "png" => Some("image/png"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "bmp" => Some("image/bmp"),
+        "svg" => Some("image/svg+xml"),
+        "pdf" => Some("application/pdf"),
+        "zip" => Some("application/zip"),
+        "7z" => Some("application/x-7z-compressed"),
+        "rar" => Some("application/vnd.rar"),
+        "tar" => Some("application/x-tar"),
+        "gz" | "tgz" => Some("application/gzip"),
+        "txt" | "log" | "md" => Some("text/plain"),
+        "json" => Some("application/json"),
+        "csv" => Some("text/csv"),
+        "apk" => Some("application/vnd.android.package-archive"),
+        "dmg" => Some("application/x-apple-diskimage"),
+        "iso" => Some("application/x-iso9660-image"),
+        "exe" => Some("application/vnd.microsoft.portable-executable"),
+        _ => None,
+    }
+}
+
 fn render_qr_svg(content: &str) -> Result<String, String> {
     let code = QrCode::new(content.as_bytes()).map_err(|e| format!("生成二维码失败: {e}"))?;
     Ok(code
@@ -2843,5 +3907,104 @@ mod tests {
         }
         let reloaded = TgSessionStore::open(path);
         assert_eq!(reloaded.home_dc_sync(), 5);
+    }
+
+    #[test]
+    fn test_render_tg_filename_template_variants() {
+        let ctx = TgFilenameContext {
+            filename: "sample_movie.mkv",
+            msg_id: 4096,
+            peer_label: "cinema_hub",
+            media_type: "video",
+            dc_id: 4,
+            date_ts: 1_700_000_000, // 2023-11-14 22:13:20 UTC
+        };
+
+        assert_eq!(render_tg_filename_template("{name}", &ctx), "sample_movie.mkv");
+        assert_eq!(
+            render_tg_filename_template("{date}_{peer}_{id}_{name}", &ctx),
+            "2023-11-14_cinema_hub_4096_sample_movie.mkv"
+        );
+        // 模板未写扩展名时自动补全原扩展名
+        assert_eq!(
+            render_tg_filename_template("{type}_{dc}_{stem}", &ctx),
+            "video_DC4_sample_movie.mkv"
+        );
+        // 含路径穿越字符会被自动净化
+        assert_eq!(
+            render_tg_filename_template("../evil/{id}_{stem}.{ext}", &ctx),
+            "4096_sample_movie.mkv"
+        );
+    }
+
+    #[test]
+    fn test_evaluate_route_rules_priority_and_skip() {
+        let video = TelegramScannedMedia {
+            canonical_url: "https://t.me/src/10".into(),
+            peer_id: -1001,
+            msg_id: 10,
+            date: 1_700_000_000,
+            media_type: "video".into(),
+            filename: "promo_ad.mp4".into(),
+            ext: "mp4".into(),
+            mime_type: Some("video/mp4".into()),
+            size: 10 * 1024 * 1024,
+            dc_id: 2,
+            caption: "Sponsored promo".into(),
+            grouped_id: None,
+            restricted: false,
+        };
+
+        let rules = vec![
+            TelegramForwardRouteRule {
+                id: "r1".into(),
+                name: "Skip ads".into(),
+                enabled: true,
+                media_types: vec![],
+                extensions: vec![],
+                keyword: Some("sponsored".into()),
+                min_size_bytes: None,
+                max_size_bytes: None,
+                action: "skip".into(),
+                target_peer: String::new(),
+                target_title: String::new(),
+            },
+            TelegramForwardRouteRule {
+                id: "r2".into(),
+                name: "Videos archive".into(),
+                enabled: true,
+                media_types: vec!["video".into()],
+                extensions: vec!["mp4".into(), "mkv".into()],
+                keyword: None,
+                min_size_bytes: Some(5 * 1024 * 1024),
+                max_size_bytes: None,
+                action: "forward".into(),
+                target_peer: "@video_archive".into(),
+                target_title: "Video Archive".into(),
+            },
+        ];
+
+        assert_eq!(evaluate_route_rules(&video, &rules, "me"), RouteDecision::Skip);
+
+        let mut clean_video = video.clone();
+        clean_video.caption = "Clean movie".into();
+        assert_eq!(
+            evaluate_route_rules(&clean_video, &rules, "me"),
+            RouteDecision::Forward {
+                target_peer: "@video_archive".into(),
+                matched_rule: true
+            }
+        );
+
+        let mut photo = clean_video.clone();
+        photo.media_type = "photo".into();
+        photo.ext = "jpg".into();
+        assert_eq!(
+            evaluate_route_rules(&photo, &rules, "me"),
+            RouteDecision::Forward {
+                target_peer: "me".into(),
+                matched_rule: false
+            }
+        );
     }
 }

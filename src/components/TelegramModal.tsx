@@ -38,6 +38,9 @@ export const TelegramModal: React.FC<TelegramModalProps> = ({
   const [dcPoolSize, setDcPoolSize] = useState(settings.tgDcPoolSize || 4);
   const [tgThreads, setTgThreads] = useState(settings.tgThreads || 4);
   const [useTakeout, setUseTakeout] = useState(settings.tgUseTakeout ?? true);
+  const [filenameTemplate, setFilenameTemplate] = useState(
+    settings.tgFilenameTemplate || "{name}"
+  );
 
   const [loginMode, setLoginMode] = useState<"qr" | "phone">("qr");
   const [qrSvg, setQrSvg] = useState<string | null>(null);
@@ -88,6 +91,7 @@ export const TelegramModal: React.FC<TelegramModalProps> = ({
       tgDcPoolSize: dcPoolSize,
       tgThreads: tgThreads,
       tgUseTakeout: useTakeout,
+      tgFilenameTemplate: filenameTemplate.trim() || "{name}",
     });
     return true;
   };
@@ -396,6 +400,60 @@ export const TelegramModal: React.FC<TelegramModalProps> = ({
                   onChange={(e) => setTgThreads(Number(e.target.value))}
                   className="w-full accent-sky-500"
                 />
+              </div>
+            </div>
+
+            <div>
+              <div className="flex items-center justify-between mb-1">
+                <label className="text-[12px] text-[#9fb0cc]">
+                  自定义下载文件名模板
+                </label>
+                <span className="text-[11px] text-[#7c8ba4] font-mono">
+                  预览:{" "}
+                  {(filenameTemplate.trim() || "{name}")
+                    .replace(/\{name\}/g, "demo_4k.mp4")
+                    .replace(/\{stem\}/g, "demo_4k")
+                    .replace(/\{ext\}/g, "mp4")
+                    .replace(/\{id\}/g, "4096")
+                    .replace(/\{peer\}/g, "TechChannel")
+                    .replace(/\{date\}/g, "20260520")
+                    .replace(/\{time\}/g, "143022")
+                    .replace(/\{type\}/g, "video")
+                    .replace(/\{dc\}/g, "2")}
+                </span>
+              </div>
+              <input
+                type="text"
+                value={filenameTemplate}
+                onChange={(e) => setFilenameTemplate(e.target.value)}
+                placeholder="{name}"
+                className="w-full px-3 py-1.5 rounded-lg bg-[#0c111a] border border-[#27344d] text-[#e6edf3] font-mono text-[12px]"
+              />
+              <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
+                {[
+                  "{name}",
+                  "{id}_{name}",
+                  "{date}_{id}_{name}",
+                  "{peer}_{id}_{name}",
+                  "{type}_{date}_{stem}.{ext}",
+                ].map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => setFilenameTemplate(preset)}
+                    className={`px-2 py-0.5 rounded text-[11px] font-mono border cursor-pointer transition-colors ${
+                      filenameTemplate === preset
+                        ? "bg-sky-500/20 border-sky-500/60 text-sky-300"
+                        : "bg-[#141c2b] border-[#25324a] text-[#8d9cb5] hover:text-white"
+                    }`}
+                  >
+                    {preset}
+                  </button>
+                ))}
+              </div>
+              <div className="text-[10.5px] text-[#6d7c96] mt-1">
+                支持占位符: {"{name}"} 原名 · {"{stem}"} 主名 · {"{ext}"} 扩展名 · {"{id}"} 消息ID ·{" "}
+                {"{peer}"} 频道 · {"{date}"} 日期 · {"{time}"} 时间 · {"{type}"} 类型 · {"{dc}"} DC
               </div>
             </div>
 
