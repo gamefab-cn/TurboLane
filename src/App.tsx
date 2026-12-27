@@ -39,6 +39,7 @@ import type {
 import { formatSpeedZero } from "./utils/format";
 
 const DEFAULT_SETTINGS: AppSettings = {
+  autoStart: false,
   downloadDir: "~/Downloads",
   maxConcurrentTasks: 5,
   defaultThreads: 8,
@@ -609,54 +610,6 @@ export function App() {
     }
   };
 
-  const handleInstallYtdlp = async () => {
-    if (!inTauri) {
-      showToast("浏览器预览模式：将在桌面端自动下载官方 yt-dlp 二进制文件");
-      return;
-    }
-    try {
-      const next = await api.installYtdlp();
-      setMediaToolchain(next);
-      showToast(
-        `yt-dlp 安装/更新成功 (${next.ytdlpVersion || "已就绪"})`
-      );
-    } catch (e) {
-      showToast(`安装 yt-dlp 失败: ${String(e)}`);
-    }
-  };
-
-  const handleInstallDeno = async () => {
-    if (!inTauri) {
-      showToast("浏览器预览模式：将在桌面端自动下载并解压官方 Deno 运行时");
-      return;
-    }
-    try {
-      const next = await api.installDeno();
-      setMediaToolchain(next);
-      showToast(
-        `Deno 安装成功 (${next.jsRuntimeVersion || "已就绪"})，YouTube EJS 求解已解锁`
-      );
-    } catch (e) {
-      showToast(`安装 Deno 失败: ${String(e)}`);
-    }
-  };
-
-  const handleInstallFfmpeg = async () => {
-    if (!inTauri) {
-      showToast("浏览器预览模式：将在桌面端自动下载官方 FFmpeg 混流器");
-      return;
-    }
-    try {
-      const next = await api.installFfmpeg();
-      setMediaToolchain(next);
-      showToast(
-        `FFmpeg 安装成功 (${next.ffmpegVersion || "已就绪"})，现已支持 1080P/4K DASH 混流`
-      );
-    } catch (e) {
-      showToast(`安装 FFmpeg 失败: ${String(e)}`);
-    }
-  };
-
   const handleRetryTask = async (task: DownloadTask) => {
     if (!inTauri) {
       showToast(`预览模式：重试任务 ${task.name}`);
@@ -672,12 +625,14 @@ export function App() {
   };
 
   const handleUpdateSettings = async (next: AppSettings) => {
-    setSettings(next);
     if (inTauri) {
       const saved = await api.updateSettings(next);
       setSettings(saved);
       api.getMediaToolchainStatus().then(setMediaToolchain).catch(() => {});
       showToast("设置已保存并立即生效");
+    } else {
+      setSettings(next);
+      showToast("预览模式：设置已更新");
     }
   };
 
@@ -934,14 +889,10 @@ export function App() {
         {showExtensionPanel && (
           <ExtensionPanel
             status={integration}
-            mediaToolchain={mediaToolchain}
             settings={settings}
             onInstallBrowser={handleInstallBrowser}
             onOpenExtensionDir={handleOpenExtensionDir}
             onRegisterProtocols={handleRegisterProtocols}
-            onInstallYtdlp={handleInstallYtdlp}
-            onInstallDeno={handleInstallDeno}
-            onInstallFfmpeg={handleInstallFfmpeg}
             onToggleSetting={(key, value) => {
               handleUpdateSettings({ ...settings, [key]: value });
             }}
@@ -957,7 +908,6 @@ export function App() {
           defaultThreads={settings.defaultThreads}
           defaultQuality={settings.mediaDefaultQuality}
           mediaToolchain={mediaToolchain}
-          onInstallYtdlp={handleInstallYtdlp}
           defaultTgThreads={settings.tgThreads || 4}
           tgAuthorized={tgStatus.authorized}
           onOpenTelegramLogin={() => setShowTelegramModal(true)}

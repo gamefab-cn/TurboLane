@@ -1,15 +1,13 @@
 import React, { useState } from "react";
-import { Check, Copy, Download, Film, FolderOpen, Link2, Loader2 } from "lucide-react";
+import { Check, Copy, FolderOpen, Link2, Loader2 } from "lucide-react";
 import type {
   AppSettings,
   BrowserIntegrationStatus,
-  MediaToolchainStatus,
 } from "../types/download";
 import { BraveIcon, ChromeIcon, EdgeIcon, FirefoxIcon } from "./BrandIcons";
 
 interface ExtensionPanelProps {
   status: BrowserIntegrationStatus;
-  mediaToolchain: MediaToolchainStatus;
   settings: AppSettings;
   onInstallBrowser: (
     browser: "chrome" | "edge" | "brave" | "firefox",
@@ -17,9 +15,6 @@ interface ExtensionPanelProps {
   ) => Promise<void>;
   onOpenExtensionDir: () => Promise<void>;
   onRegisterProtocols: () => Promise<void>;
-  onInstallYtdlp: () => Promise<void>;
-  onInstallDeno: () => Promise<void>;
-  onInstallFfmpeg: () => Promise<void>;
   onToggleSetting: (
     key: "smartMagnetDetect" | "takeoverBrowserDownloads" | "mediaSniffing",
     value: boolean
@@ -28,23 +23,16 @@ interface ExtensionPanelProps {
 
 export const ExtensionPanel: React.FC<ExtensionPanelProps> = ({
   status,
-  mediaToolchain,
   settings,
   onInstallBrowser,
   onOpenExtensionDir,
   onRegisterProtocols,
-  onInstallYtdlp,
-  onInstallDeno,
-  onInstallFfmpeg,
   onToggleSetting,
 }) => {
   const [installing, setInstalling] = useState<string | null>(null);
   const [openingDir, setOpeningDir] = useState(false);
   const [copiedPath, setCopiedPath] = useState(false);
   const [registering, setRegistering] = useState(false);
-  const [installingYtdlp, setInstallingYtdlp] = useState(false);
-  const [installingDeno, setInstallingDeno] = useState(false);
-  const [installingFfmpeg, setInstallingFfmpeg] = useState(false);
   const [customExtId, setCustomExtId] = useState("");
 
   const browsers: {
@@ -110,33 +98,6 @@ export const ExtensionPanel: React.FC<ExtensionPanelProps> = ({
       await onRegisterProtocols();
     } finally {
       setRegistering(false);
-    }
-  };
-
-  const handleInstallYtdlp = async () => {
-    setInstallingYtdlp(true);
-    try {
-      await onInstallYtdlp();
-    } finally {
-      setInstallingYtdlp(false);
-    }
-  };
-
-  const handleInstallDeno = async () => {
-    setInstallingDeno(true);
-    try {
-      await onInstallDeno();
-    } finally {
-      setInstallingDeno(false);
-    }
-  };
-
-  const handleInstallFfmpeg = async () => {
-    setInstallingFfmpeg(true);
-    try {
-      await onInstallFfmpeg();
-    } finally {
-      setInstallingFfmpeg(false);
     }
   };
 
@@ -253,90 +214,6 @@ export const ExtensionPanel: React.FC<ExtensionPanelProps> = ({
         </div>
 
         <div className="my-4 border-t border-[#1e273a]" />
-
-        {/* 音视频引擎（yt-dlp / JS 运行时 / FFmpeg）状态卡 */}
-        <div className="rounded-xl bg-[#151c2a] border border-[#232f45] p-3 mb-4 space-y-2.5">
-          <div className="flex items-center justify-between">
-            <span className="inline-flex items-center gap-1.5 text-[12.5px] font-semibold text-[#e6edf3]">
-              <Film className="w-3.5 h-3.5 text-sky-400" />
-              音视频引擎 (yt-dlp)
-            </span>
-            <span
-              className={`text-[10.5px] px-1.5 py-0.5 rounded font-medium ${
-                mediaToolchain.ytdlpFound
-                  ? "bg-emerald-500/15 text-emerald-400"
-                  : "bg-amber-500/15 text-amber-300"
-              }`}
-            >
-              {mediaToolchain.ytdlpFound
-                ? mediaToolchain.ytdlpVersion || "就绪"
-                : "未安装"}
-            </span>
-          </div>
-
-          {/* 依赖状态明细：YouTube EJS JS 运行时 & FFmpeg 混流器 */}
-          <div className="space-y-1.5 text-[11px]">
-            <div className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-[#101624] border border-[#1e2940]">
-              <span className="text-[#9fb0cc] truncate" title="YouTube 新版解签名必需 (Deno / Node)">
-                JS 运行时 (YouTube)
-              </span>
-              {mediaToolchain.jsRuntimeFound ? (
-                <span className="text-emerald-400 font-medium shrink-0">
-                  {mediaToolchain.jsRuntimeKind?.toUpperCase() || "就绪"}
-                </span>
-              ) : (
-                <button
-                  type="button"
-                  disabled={installingDeno}
-                  onClick={handleInstallDeno}
-                  className="px-1.5 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/35 inline-flex items-center gap-1 cursor-pointer shrink-0"
-                >
-                  {installingDeno && <Loader2 className="w-2.5 h-2.5 animate-spin" />}
-                  {installingDeno ? "安装中..." : "安装 Deno"}
-                </button>
-              )}
-            </div>
-
-            <div className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-[#101624] border border-[#1e2940]">
-              <span className="text-[#9fb0cc] truncate" title="B站 / YouTube 1080P+ DASH 音视频混流必需">
-                FFmpeg 混流 (HD/4K)
-              </span>
-              {mediaToolchain.ffmpegFound ? (
-                <span className="text-emerald-400 font-medium shrink-0">已就绪</span>
-              ) : (
-                <button
-                  type="button"
-                  disabled={installingFfmpeg}
-                  onClick={handleInstallFfmpeg}
-                  className="px-1.5 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/35 inline-flex items-center gap-1 cursor-pointer shrink-0"
-                >
-                  {installingFfmpeg && <Loader2 className="w-2.5 h-2.5 animate-spin" />}
-                  {installingFfmpeg ? "安装中..." : "安装 FFmpeg"}
-                </button>
-              )}
-            </div>
-          </div>
-
-          <button
-            type="button"
-            disabled={installingYtdlp}
-            onClick={handleInstallYtdlp}
-            className="w-full py-1.5 px-2.5 rounded-lg bg-[#1b273e] hover:bg-[#233250] disabled:opacity-60 border border-[#2e4063] text-[11.5px] font-medium text-[#d8e6fc] flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
-          >
-            {installingYtdlp ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-            ) : (
-              <Download className="w-3.5 h-3.5 text-sky-400" />
-            )}
-            <span>
-              {installingYtdlp
-                ? "正在下载官方 yt-dlp..."
-                : mediaToolchain.ytdlpFound
-                ? "更新内置 yt-dlp"
-                : "一键安装 yt-dlp"}
-            </span>
-          </button>
-        </div>
 
         {/* 接管与智能识别开关 */}
         <div className="space-y-3.5">

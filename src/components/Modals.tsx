@@ -52,7 +52,6 @@ interface NewTaskModalProps {
   defaultThreads: number;
   defaultQuality: string;
   mediaToolchain: MediaToolchainStatus;
-  onInstallYtdlp: () => Promise<void>;
   defaultTgThreads: number;
   tgAuthorized: boolean;
   onOpenTelegramLogin: () => void;
@@ -98,7 +97,6 @@ export const NewTaskModal: React.FC<NewTaskModalProps> = ({
   defaultThreads,
   defaultQuality,
   mediaToolchain,
-  onInstallYtdlp,
   defaultTgThreads,
   tgAuthorized,
   onOpenTelegramLogin,
@@ -133,7 +131,6 @@ export const NewTaskModal: React.FC<NewTaskModalProps> = ({
   );
   const [probing, setProbing] = useState(false);
   const [probeResult, setProbeResult] = useState<MediaProbeResult | null>(null);
-  const [installingYtdlp, setInstallingYtdlp] = useState(false);
 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -203,18 +200,6 @@ export const NewTaskModal: React.FC<NewTaskModalProps> = ({
       setError(String(e));
     } finally {
       setProbing(false);
-    }
-  };
-
-  const handleInstallYtdlpHere = async () => {
-    setInstallingYtdlp(true);
-    setError(null);
-    try {
-      await onInstallYtdlp();
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setInstallingYtdlp(false);
     }
   };
 
@@ -411,25 +396,6 @@ export const NewTaskModal: React.FC<NewTaskModalProps> = ({
           </>
         ) : mode === "media" ? (
           <>
-            {!mediaToolchain.ytdlpFound && (
-              <div className="flex items-center justify-between gap-3 px-3 py-2.5 rounded-lg bg-amber-500/12 border border-amber-500/35 text-[12px] text-amber-200">
-                <span>未检测到 yt-dlp，安装后即可解析 YouTube / X / B站 / 抖音</span>
-                <button
-                  type="button"
-                  disabled={installingYtdlp}
-                  onClick={handleInstallYtdlpHere}
-                  className="px-2.5 py-1 rounded-md bg-amber-500/25 hover:bg-amber-500/35 text-amber-100 font-medium inline-flex items-center gap-1 shrink-0 cursor-pointer"
-                >
-                  {installingYtdlp ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <Download className="w-3.5 h-3.5" />
-                  )}
-                  一键安装
-                </button>
-              </div>
-            )}
-
             <div>
               <label className="block text-[#9fb0cc] mb-1">
                 视频页面链接（支持 YouTube / X / 哔哩哔哩 / 抖音 / M3U8 等）
@@ -1020,8 +986,9 @@ export const SettingsModal: React.FC<{
   const inTauri = isTauriRuntime();
   const [form, setForm] = useState<AppSettings>({ ...settings });
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
-  const [currentVersion, setCurrentVersion] = useState("0.2.4");
+  const [currentVersion, setCurrentVersion] = useState("0.2.5");
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [downloadingMode, setDownloadingMode] = useState<
     "download" | "install" | null
@@ -1033,6 +1000,12 @@ export const SettingsModal: React.FC<{
     if (!inTauri) return;
     getVersion()
       .then((v) => setCurrentVersion(v))
+      .catch(() => {});
+    api
+      .getSettings()
+      .then((latest) =>
+        setForm((prev) => ({ ...prev, autoStart: Boolean(latest.autoStart) }))
+      )
       .catch(() => {});
   }, [inTauri]);
 
@@ -1086,9 +1059,12 @@ export const SettingsModal: React.FC<{
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
+    setSaveError(null);
     try {
       await onSave(form);
       onClose();
+    } catch (err) {
+      setSaveError(String(err));
     } finally {
       setSaving(false);
     }
@@ -1101,6 +1077,35 @@ export const SettingsModal: React.FC<{
       onClose={onClose}
     >
       <form onSubmit={handleSubmit} className="space-y-4 text-[13px]">
+        <div className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl bg-[#0f141f] border border-[#24314a]">
+          <div>
+            <div className="text-[13px] font-medium text-[#e6edf3]">
+              开机自启动
+            </div>
+            <div className="text-[11.5px] text-[#7c8ba4] mt-0.5">
+              随系统登录自动启动 TurboLane
+            </div>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-label="开机自启动"
+            aria-checked={Boolean(form.autoStart)}
+            onClick={() =>
+              setForm({ ...form, autoStart: !form.autoStart })
+            }
+            className={`w-10 h-5.5 rounded-full transition-colors p-0.5 shrink-0 cursor-pointer ${
+              form.autoStart ? "bg-emerald-500" : "bg-[#2a3449]"
+            }`}
+          >
+            <div
+              className={`w-4.5 h-4.5 rounded-full bg-white shadow transition-transform ${
+                form.autoStart ? "translate-x-[18px]" : "translate-x-0"
+              }`}
+            />
+          </button>
+        </div>
+
         <div>
           <label className="block text-[#9fb0cc] mb-1">默认下载目录</label>
           <input
@@ -1182,7 +1187,7 @@ export const SettingsModal: React.FC<{
           </div>
         </div>
 
-        {/* 在线音视频 yt-dlp / FFmpeg 配置 */}
+        {/* 在线音视频配置（使用应用内置 yt-dlp / FFmpeg） */}
         <div className="pt-2 border-t border-[#1e283b] space-y-3">
           <div className="grid grid-cols-2 gap-3">
             <div>
@@ -1205,46 +1210,6 @@ export const SettingsModal: React.FC<{
             </div>
             <div>
               <label className="block text-[#9fb0cc] mb-1">
-                自定义 yt-dlp 路径（留空自动查找）
-              </label>
-              <input
-                type="text"
-                value={form.ytdlpPath}
-                onChange={(e) => setForm({ ...form, ytdlpPath: e.target.value })}
-                placeholder="自动检测内置或系统 PATH"
-                className="w-full px-3 py-2 rounded-lg bg-[#0f141f] border border-[#27344d] text-[#e6edf3]"
-              />
-            </div>
-          </div>
-          <div>
-            <label className="block text-[#9fb0cc] mb-1">
-              自定义 FFmpeg 路径（留空自动查找，用于 1080P/4K 音视频混流）
-            </label>
-            <input
-              type="text"
-              value={form.ffmpegPath}
-              onChange={(e) => setForm({ ...form, ffmpegPath: e.target.value })}
-              placeholder="自动检测内置或系统 PATH"
-              className="w-full px-3 py-2 rounded-lg bg-[#0f141f] border border-[#27344d] text-[#e6edf3]"
-            />
-          </div>
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <label className="block text-[#9fb0cc] mb-1">
-                在线视频代理（YouTube/X 等，留空跟随系统）
-              </label>
-              <input
-                type="text"
-                value={form.mediaProxyUrl || ""}
-                onChange={(e) =>
-                  setForm({ ...form, mediaProxyUrl: e.target.value })
-                }
-                placeholder="http://127.0.0.1:7890 或 socks5://..."
-                className="w-full px-3 py-2 rounded-lg bg-[#0f141f] border border-[#27344d] text-[#e6edf3] font-mono text-[12px]"
-              />
-            </div>
-            <div>
-              <label className="block text-[#9fb0cc] mb-1">
                 无 Cookie 时自动读取浏览器登录态
               </label>
               <select
@@ -1261,6 +1226,20 @@ export const SettingsModal: React.FC<{
                 <option value="firefox">Firefox</option>
               </select>
             </div>
+          </div>
+          <div>
+            <label className="block text-[#9fb0cc] mb-1">
+              在线视频代理（YouTube/X 等，留空跟随系统）
+            </label>
+            <input
+              type="text"
+              value={form.mediaProxyUrl || ""}
+              onChange={(e) =>
+                setForm({ ...form, mediaProxyUrl: e.target.value })
+              }
+              placeholder="http://127.0.0.1:7890 或 socks5://..."
+              className="w-full px-3 py-2 rounded-lg bg-[#0f141f] border border-[#27344d] text-[#e6edf3] font-mono text-[12px]"
+            />
           </div>
           <label className="flex items-center gap-2 text-[#c5d0e3] cursor-pointer">
             <input
@@ -1483,6 +1462,12 @@ export const SettingsModal: React.FC<{
             </div>
           )}
         </div>
+
+        {saveError && (
+          <div className="px-3 py-2 rounded-lg bg-rose-500/15 border border-rose-500/35 text-rose-300 text-[12px] break-all">
+            保存失败：{saveError}
+          </div>
+        )}
 
         <div className="flex justify-end gap-2.5 pt-2">
           <button

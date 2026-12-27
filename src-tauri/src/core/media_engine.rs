@@ -192,18 +192,21 @@ pub fn diagnose_ytdlp_error(
         || (site == "youtube" && !has_js_runtime && (lower.contains("403") || lower.contains("format")))
     {
         if !has_js_runtime {
-            hints.push("缺少外部 JS 运行时：请在右侧「音视频引擎」卡片点击「一键安装 Deno」");
+            hints.push("当前系统未检测到 JS 运行时 (Node/Deno)，部分 YouTube 视频可能受限");
         } else {
-            hints.push("YouTube 签名策略已更新：建议点击「更新内置 yt-dlp」并重试");
+            hints.push("YouTube 签名策略已更新：请升级至最新版 TurboLane 后重试");
         }
     }
     if lower.contains("412") || (site == "bilibili" && lower.contains("precondition failed")) {
         hints.push("B站风控拦截 (HTTP 412)：请确保开启「国内站点自动直连」并使用浏览器扩展推送或登录态 Cookie");
     }
+    if site == "douyin" && (lower.contains("fresh cookies") || lower.contains("argus")) {
+        hints.push("抖音 PC 接口受风控限制：请确认该视频为公开状态、在设置中开启「国内站点自动直连」后重试");
+    }
     if (lower.contains("requested format is not available") || lower.contains("ffmpeg"))
         && !has_ffmpeg
     {
-        hints.push("缺少 FFmpeg 混流器：请在右侧「音视频引擎」卡片点击「一键安装 FFmpeg」以支持 1080P/4K DASH 音视频合并");
+        hints.push("内置 FFmpeg 混流器缺失，请重新安装完整版 TurboLane 以支持 1080P/4K DASH 音视频合并");
     }
     if lower.contains("timed out")
         || lower.contains("unable to download webpage")
@@ -752,7 +755,24 @@ impl MediaEngine {
         dirs
     }
 
-    /// 查找可执行文件（优先级：用户配置路径 -> AppData/bin(用户更新版) -> 安装包内置 resources/bin -> PATH -> 常见目录）
+    /// 仅从安装包内置 `resources/bin` 目录查找可执行文件（强制使用应用内置版本，忽略外部自定义或系统 PATH）
+    pub fn find_bundled_binary(&self, name: &str) -> Option<PathBuf> {
+        let exe_name = if cfg!(windows) {
+            format!("{name}.exe")
+        } else {
+            name.to_string()
+        };
+
+        for dir in self.bundled_bin_dirs() {
+            let cand = dir.join(&exe_name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+        None
+    }
+
+    /// 查找辅助可执行文件（用于探测系统/内置 JS 运行时）
     pub fn find_binary(&self, name: &str, custom_path: &str) -> Option<PathBuf> {
         let custom = custom_path.trim();
         if !custom.is_empty() {
@@ -768,17 +788,14 @@ impl MediaEngine {
             name.to_string()
         };
 
+        // 优先使用安装包内置二进制文件
+        if let Some(bundled) = self.find_bundled_binary(name) {
+            return Some(bundled);
+        }
+
         let managed = self.managed_bin_dir().join(&exe_name);
         if managed.is_file() {
             return Some(managed);
-        }
-
-        // 安装包内置二进制文件（无需手动下载，开箱即用）
-        for dir in self.bundled_bin_dirs() {
-            let cand = dir.join(&exe_name);
-            if cand.is_file() {
-                return Some(cand);
-            }
         }
 
         if let Some(paths) = std::env::var_os("PATH") {
@@ -840,14 +857,14 @@ impl MediaEngine {
         None
     }
 
-    /// 检测 yt-dlp / FFmpeg / JS 运行时工具链状态与版本
+    /// 检测内置 yt-dlp / FFmpeg 与 JS 运行时工具链状态与版本
     pub async fn detect_toolchain(
         &self,
-        custom_ytdlp: &str,
-        custom_ffmpeg: &str,
+        _custom_ytdlp: &str,
+        _custom_ffmpeg: &str,
     ) -> MediaToolchainStatus {
-        let ytdlp_bin = self.find_binary("yt-dlp", custom_ytdlp);
-        let ffmpeg_bin = self.find_binary("ffmpeg", custom_ffmpeg);
+        let ytdlp_bin = self.find_bundled_binary("yt-dlp");
+        let ffmpeg_bin = self.find_bundled_binary("ffmpeg");
         let js_rt = self.find_js_runtime();
 
         let ytdlp_version = match &ytdlp_bin {
@@ -1187,15 +1204,18 @@ impl MediaEngine {
             return Err("仅支持 http:// 或 https:// 在线音视频链接".to_string());
         }
 
-        let Some(ytdlp_bin) = self.find_binary("yt-dlp", &net_opts.custom_ytdlp) else {
-            return Err(
-                "未检测到 yt-dlp，请在右侧「音视频引擎」卡片中点击「一键安装 yt-dlp」"
-                    .to_string(),
-            );
+        let site = detect_media_site(url);
+        if site == "douyin" && is_douyin_page_or_short_url(url) {
+            if let Ok(resolved) = self.resolve_douyin_media(url, net_opts).await {
+                return Ok(resolved.into_probe_result(url));
+            }
+        }
+
+        let Some(ytdlp_bin) = self.find_bundled_binary("yt-dlp") else {
+            return Err("未检测到内置音视频引擎 (yt-dlp)，请重新安装完整版 TurboLane".to_string());
         };
 
-        let site = detect_media_site(url);
-        let has_ffmpeg = self.find_binary("ffmpeg", &net_opts.custom_ffmpeg).is_some();
+        let has_ffmpeg = self.find_bundled_binary("ffmpeg").is_some();
         let js_runtime = self.find_js_runtime();
         let cookie_content = Self::resolve_cookie_content(url, headers, cookies_txt);
         let cookie_guard = match cookie_content {
@@ -1300,15 +1320,15 @@ impl MediaEngine {
             }
         };
 
-        let Some(ytdlp_bin) = self.find_binary("yt-dlp", &net_opts.custom_ytdlp) else {
+        let Some(ytdlp_bin) = self.find_bundled_binary("yt-dlp") else {
             self.mark_error(
                 &task_id,
                 &tasks,
-                "未找到 yt-dlp，请先在右侧「音视频引擎」卡片点击「一键安装 yt-dlp」".to_string(),
+                "未检测到内置音视频引擎 (yt-dlp)，请重新安装完整版 TurboLane".to_string(),
             );
             return;
         };
-        let ffmpeg_bin = self.find_binary("ffmpeg", &net_opts.custom_ffmpeg);
+        let ffmpeg_bin = self.find_bundled_binary("ffmpeg");
         let has_ffmpeg = ffmpeg_bin.is_some();
         let js_runtime = self.find_js_runtime();
 
@@ -1362,7 +1382,134 @@ impl MediaEngine {
             }
         }
 
-        let output_template = build_output_template(&task_snapshot.name);
+        let mut effective_snapshot = task_snapshot.clone();
+        let mut output_template = build_output_template(&effective_snapshot.name);
+
+        // 抖音 PC Web 接口受 Argus 网关风控限制，上游 yt-dlp 会固定报错 "Fresh cookies are needed"；
+        // 优先走内置移动端分享页 SSR 免 Cookie 无水印直链通道，拿到真实 CDN MP4/音频后交给下载器执行。
+        if site == "douyin" && is_douyin_page_or_short_url(&task_snapshot.url) {
+            if let Ok(resolved) = self.resolve_douyin_media(&task_snapshot.url, &net_opts).await {
+                let needs_title = effective_snapshot.name.trim().is_empty()
+                    || effective_snapshot.name == "在线音视频任务"
+                    || effective_snapshot.name.starts_with("http");
+                if needs_title && !resolved.title.trim().is_empty() {
+                    let clean_title = sanitize_filename(&resolved.title);
+                    effective_snapshot.name = clean_title.clone();
+                    output_template = build_output_template(&clean_title);
+                    let mut guard = tasks.lock().unwrap();
+                    if let Some(t) = guard.get_mut(&task_id) {
+                        t.name = clean_title;
+                        if t.media_thumbnail.is_none() {
+                            t.media_thumbnail = resolved.thumbnail.clone();
+                        }
+                        if t.media_duration.is_none() {
+                            t.media_duration = resolved.duration_seconds;
+                        }
+                        t.updated_at = chrono::Utc::now().timestamp();
+                        let _ = self.db.upsert_task(t);
+                    }
+                }
+                if output_template.contains("%(title)") {
+                    output_template = format!("douyin_{}.%(ext)s", resolved.aweme_id);
+                }
+
+                let is_audio_request = task_snapshot.media_audio_only
+                    || matches!(
+                        task_snapshot
+                            .media_format
+                            .as_deref()
+                            .unwrap_or("")
+                            .trim()
+                            .to_ascii_lowercase()
+                            .as_str(),
+                        "audio" | "audio_m4a" | "audio_mp3" | "douyin_audio"
+                    );
+
+                let candidate_urls = resolved.pick_candidate_urls(
+                    task_snapshot.media_format.as_deref(),
+                    is_audio_request,
+                );
+                let douyin_format_args = if is_audio_request {
+                    format_args.clone()
+                } else {
+                    vec!["-f".to_string(), "best".to_string()]
+                };
+
+                let mut douyin_last_err: Option<String> = None;
+                for cand_url in candidate_urls {
+                    if cancel.is_cancelled() {
+                        drop(cookie_guard);
+                        let mut guard = tasks.lock().unwrap();
+                        if let Some(t) = guard.get_mut(&task_id) {
+                            t.download_speed = 0;
+                            t.disk_write_speed = 0;
+                            t.active_threads = 0;
+                            t.eta_seconds = None;
+                        }
+                        return;
+                    }
+
+                    let direct_url = self.resolve_douyin_redirect_url(&cand_url, &net_opts).await;
+                    let mut attempt_snapshot = effective_snapshot.clone();
+                    attempt_snapshot.url = direct_url;
+                    attempt_snapshot.headers.clear();
+                    attempt_snapshot
+                        .headers
+                        .insert("User-Agent".to_string(), DOUYIN_MOBILE_UA.to_string());
+                    attempt_snapshot
+                        .headers
+                        .insert("Referer".to_string(), "https://www.douyin.com/".to_string());
+
+                    match self
+                        .execute_ytdlp_attempt(
+                            &ytdlp_bin,
+                            ffmpeg_bin.as_deref(),
+                            &task_id,
+                            &attempt_snapshot,
+                            "generic",
+                            &output_template,
+                            &douyin_format_args,
+                            None,
+                            &net_opts,
+                            js_runtime.as_ref(),
+                            max_download_speed_kbps,
+                            &[],
+                            net_opts.direct_cn_sites,
+                            &tasks,
+                            &cancel,
+                        )
+                        .await
+                    {
+                        AttemptOutcome::Completed => {
+                            drop(cookie_guard);
+                            return;
+                        }
+                        AttemptOutcome::Cancelled => {
+                            drop(cookie_guard);
+                            let mut guard = tasks.lock().unwrap();
+                            if let Some(t) = guard.get_mut(&task_id) {
+                                t.download_speed = 0;
+                                t.disk_write_speed = 0;
+                                t.active_threads = 0;
+                                t.eta_seconds = None;
+                            }
+                            return;
+                        }
+                        AttemptOutcome::Failed(e) => {
+                            douyin_last_err = Some(e);
+                        }
+                    }
+                }
+
+                if let Some(err) = douyin_last_err {
+                    drop(cookie_guard);
+                    let diagnosed =
+                        diagnose_ytdlp_error(&site, &err, has_ffmpeg, js_runtime.is_some());
+                    self.mark_error(&task_id, &tasks, diagnosed);
+                    return;
+                }
+            }
+        }
 
         // 首次执行（标准最优参数）
         let first_attempt = self
@@ -1370,7 +1517,7 @@ impl MediaEngine {
                 &ytdlp_bin,
                 ffmpeg_bin.as_deref(),
                 &task_id,
-                &task_snapshot,
+                &effective_snapshot,
                 &site,
                 &output_template,
                 &format_args,
@@ -1413,7 +1560,7 @@ impl MediaEngine {
                             &ytdlp_bin,
                             ffmpeg_bin.as_deref(),
                             &task_id,
-                            &task_snapshot,
+                            &effective_snapshot,
                             &site,
                             &output_template,
                             &format_args,
@@ -1739,6 +1886,121 @@ impl MediaEngine {
         }
     }
 
+    fn build_douyin_http_client(
+        net_opts: &MediaNetworkOptions,
+        follow_redirects: bool,
+    ) -> Result<reqwest::Client, String> {
+        let mut builder = reqwest::Client::builder()
+            .user_agent(DOUYIN_MOBILE_UA)
+            .timeout(std::time::Duration::from_secs(20));
+        if !follow_redirects {
+            builder = builder.redirect(reqwest::redirect::Policy::none());
+        }
+        if net_opts.direct_cn_sites {
+            builder = builder.no_proxy();
+        } else if !net_opts.proxy_url.trim().is_empty() {
+            if let Ok(proxy) = reqwest::Proxy::all(net_opts.proxy_url.trim()) {
+                builder = builder.proxy(proxy);
+            }
+        }
+        builder
+            .build()
+            .map_err(|e| format!("初始化抖音解析 HTTP 客户端失败: {e}"))
+    }
+
+    /// 通过抖音移动端分享页 SSR (`iesdouyin.com/share/video/{id}/`) 免 Cookie/免签名解析无水印视频流
+    async fn resolve_douyin_media(
+        &self,
+        raw_url: &str,
+        net_opts: &MediaNetworkOptions,
+    ) -> Result<DouyinResolvedMedia, String> {
+        let client = Self::build_douyin_http_client(net_opts, true)?;
+
+        let aweme_id = if let Some(id) = extract_douyin_aweme_id(raw_url) {
+            id
+        } else if is_douyin_short_link(raw_url) {
+            let resp = client
+                .get(raw_url.trim())
+                .send()
+                .await
+                .map_err(|e| format!("解析抖音短链跳转失败: {e}"))?;
+            extract_douyin_aweme_id(resp.url().as_str())
+                .ok_or_else(|| "无法从抖音短链重定向地址提取视频 ID".to_string())?
+        } else {
+            return Err("未识别到有效的抖音视频 ID".to_string());
+        };
+
+        let share_url = format!("https://www.iesdouyin.com/share/video/{aweme_id}/");
+        let resp = client
+            .get(&share_url)
+            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            .header("Accept-Language", "zh-CN,zh;q=0.9")
+            .send()
+            .await
+            .map_err(|e| format!("请求抖音分享页失败: {e}"))?;
+
+        if !resp.status().is_success() {
+            return Err(format!("抖音分享页返回异常状态码: {}", resp.status()));
+        }
+        let html = resp
+            .text()
+            .await
+            .map_err(|e| format!("读取抖音分享页内容失败: {e}"))?;
+
+        let json_str = extract_json_object_after(&html, "_ROUTER_DATA")
+            .ok_or_else(|| "抖音分享页未包含 _ROUTER_DATA 元数据".to_string())?;
+        parse_douyin_router_data_json(&aweme_id, json_str)
+    }
+
+    /// 预解析 `/aweme/v1/play/` 的 302 跳转，获取真实 CDN MP4 直链（需要移动 UA 才可拿到 1080P 无水印地址）
+    async fn resolve_douyin_redirect_url(
+        &self,
+        play_url: &str,
+        net_opts: &MediaNetworkOptions,
+    ) -> String {
+        let Ok(client) = Self::build_douyin_http_client(net_opts, false) else {
+            return play_url.to_string();
+        };
+
+        let head_resp = client
+            .head(play_url)
+            .header("Referer", "https://www.douyin.com/")
+            .send()
+            .await;
+
+        let extract_loc = |resp: &reqwest::Response| -> Option<String> {
+            if !resp.status().is_redirection() {
+                return None;
+            }
+            let loc = resp.headers().get(reqwest::header::LOCATION)?.to_str().ok()?.trim();
+            if loc.starts_with("http://") || loc.starts_with("https://") {
+                Some(loc.to_string())
+            } else {
+                None
+            }
+        };
+
+        if let Ok(ref resp) = head_resp {
+            if let Some(loc) = extract_loc(resp) {
+                return loc;
+            }
+        }
+
+        if let Ok(resp) = client
+            .get(play_url)
+            .header("Referer", "https://www.douyin.com/")
+            .header("Range", "bytes=0-0")
+            .send()
+            .await
+        {
+            if let Some(loc) = extract_loc(&resp) {
+                return loc;
+            }
+        }
+
+        play_url.to_string()
+    }
+
     fn mark_error(
         &self,
         task_id: &str,
@@ -1757,6 +2019,439 @@ impl MediaEngine {
             let _ = self.db.upsert_task(t);
         }
     }
+}
+
+const DOUYIN_MOBILE_UA: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
+
+#[derive(Debug, Clone)]
+struct DouyinStreamVariant {
+    format_id: String,
+    height: Option<u32>,
+    width: Option<u32>,
+    label: String,
+    url: String,
+}
+
+#[derive(Debug, Clone)]
+struct DouyinResolvedMedia {
+    aweme_id: String,
+    title: String,
+    uploader: Option<String>,
+    duration_seconds: Option<u64>,
+    thumbnail: Option<String>,
+    video_streams: Vec<DouyinStreamVariant>,
+    music_url: Option<String>,
+}
+
+impl DouyinResolvedMedia {
+    fn into_probe_result(self, original_url: &str) -> MediaProbeResult {
+        let mut formats: Vec<MediaFormatItem> = self
+            .video_streams
+            .iter()
+            .map(|v| MediaFormatItem {
+                format_id: v.format_id.clone(),
+                ext: "mp4".to_string(),
+                resolution: match v.height {
+                    Some(h) if h > 0 => format!("{h}p"),
+                    _ => v.label.clone(),
+                },
+                width: v.width,
+                height: v.height,
+                fps: None,
+                vcodec: "h264".to_string(),
+                acodec: "aac".to_string(),
+                abr: None,
+                tbr: None,
+                filesize: None,
+                format_note: format!("{} (无水印)", v.label),
+                has_video: true,
+                has_audio: true,
+            })
+            .collect();
+
+        if self.music_url.is_some() {
+            formats.push(MediaFormatItem {
+                format_id: "douyin_audio".to_string(),
+                ext: "mp3".to_string(),
+                resolution: "仅音频".to_string(),
+                width: None,
+                height: None,
+                fps: None,
+                vcodec: "none".to_string(),
+                acodec: "mp3".to_string(),
+                abr: None,
+                tbr: None,
+                filesize: None,
+                format_note: "原声音乐".to_string(),
+                has_video: false,
+                has_audio: true,
+            });
+        }
+
+        MediaProbeResult {
+            url: original_url.trim().to_string(),
+            webpage_url: format!("https://www.douyin.com/video/{}", self.aweme_id),
+            site: "douyin".to_string(),
+            title: self.title,
+            uploader: self.uploader,
+            duration_seconds: self.duration_seconds,
+            thumbnail: self.thumbnail,
+            extractor: "DouyinSSR".to_string(),
+            formats,
+        }
+    }
+
+    fn pick_candidate_urls(
+        &self,
+        format_selector: Option<&str>,
+        audio_only: bool,
+    ) -> Vec<String> {
+        let mut ordered = Vec::new();
+        let mut push_unique = |u: String| {
+            if !u.is_empty() && !ordered.contains(&u) {
+                ordered.push(u);
+            }
+        };
+
+        if audio_only {
+            if let Some(ref m) = self.music_url {
+                push_unique(m.clone());
+            }
+            // 若无独立音频轨，回退到最高清视频直链（由 yt-dlp + FFmpeg 提取 M4A/MP3）
+            for v in &self.video_streams {
+                push_unique(v.url.clone());
+            }
+            return ordered;
+        }
+
+        let sel = format_selector.unwrap_or("best").trim().to_ascii_lowercase();
+        if let Some(exact) = self
+            .video_streams
+            .iter()
+            .find(|v| v.format_id.eq_ignore_ascii_case(&sel))
+        {
+            push_unique(exact.url.clone());
+        } else if matches!(sel.as_str(), "720" | "720p") {
+            if let Some(v720) = self
+                .video_streams
+                .iter()
+                .find(|v| v.height == Some(720) || v.format_id.contains("720"))
+            {
+                push_unique(v720.url.clone());
+            }
+        } else if matches!(sel.as_str(), "480" | "480p" | "360" | "360p") {
+            if let Some(vlow) = self.video_streams.last() {
+                push_unique(vlow.url.clone());
+            }
+        }
+
+        for v in &self.video_streams {
+            push_unique(v.url.clone());
+        }
+        ordered
+    }
+}
+
+fn is_douyin_short_link(raw_url: &str) -> bool {
+    url::Url::parse(raw_url.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case("v.douyin.com")))
+        .unwrap_or(false)
+}
+
+fn is_douyin_page_or_short_url(raw_url: &str) -> bool {
+    is_douyin_short_link(raw_url) || extract_douyin_aweme_id(raw_url).is_some()
+}
+
+/// 从抖音页面链接（`/video/{id}`、`/note/{id}`、`/share/video/{id}`、`?modal_id={id}`）提取纯数字 `aweme_id`
+pub fn extract_douyin_aweme_id(raw_url: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw_url.trim()).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let is_douyin_host = host == "douyin.com"
+        || host.ends_with(".douyin.com")
+        || host == "iesdouyin.com"
+        || host.ends_with(".iesdouyin.com");
+    if !is_douyin_host {
+        return None;
+    }
+
+    for (k, v) in parsed.query_pairs() {
+        if matches!(
+            k.to_ascii_lowercase().as_str(),
+            "modal_id" | "aweme_id" | "vid"
+        ) {
+            let trimmed = v.trim();
+            if trimmed.len() >= 10 && trimmed.chars().all(|c| c.is_ascii_digit()) {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+
+    let segments: Vec<&str> = parsed
+        .path_segments()
+        .map(|s| s.filter(|p| !p.is_empty()).collect())
+        .unwrap_or_default();
+    for win in segments.windows(2) {
+        if matches!(
+            win[0].to_ascii_lowercase().as_str(),
+            "video" | "note" | "slides"
+        ) {
+            let cand = win[1].trim();
+            if cand.len() >= 10 && cand.chars().all(|c| c.is_ascii_digit()) {
+                return Some(cand.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// 在 HTML 文本中按花括号深度栈提取 `marker` 之后的第一个完整 JSON 对象（跳过字符串字面量与转义符）
+fn extract_json_object_after<'a>(html: &'a str, marker: &str) -> Option<&'a str> {
+    let marker_pos = html.find(marker)?;
+    let after_marker = &html[marker_pos + marker.len()..];
+    let rel_start = after_marker.find('{')?;
+    let slice = &after_marker[rel_start..];
+
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    for (idx, ch) in slice.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(&slice[..idx + ch.len_utf8()]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn convert_douyin_play_url_watermark_free(raw_url: &str, ratio: &str) -> String {
+    let no_wm = raw_url.replace("/playwm/", "/play/");
+    if let Ok(mut parsed) = url::Url::parse(&no_wm) {
+        let mut pairs: Vec<(String, String)> = parsed
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        let mut updated_ratio = false;
+        for (k, v) in &mut pairs {
+            if k == "ratio" {
+                *v = ratio.to_string();
+                updated_ratio = true;
+            }
+        }
+        if !updated_ratio && pairs.iter().any(|(k, _)| k == "video_id") {
+            pairs.push(("ratio".to_string(), ratio.to_string()));
+        }
+        parsed.query_pairs_mut().clear().extend_pairs(pairs);
+        return parsed.to_string();
+    }
+    no_wm
+}
+
+fn parse_douyin_router_data_json(
+    aweme_id_fallback: &str,
+    json_str: &str,
+) -> Result<DouyinResolvedMedia, String> {
+    let root: serde_json::Value =
+        serde_json::from_str(json_str).map_err(|e| format!("解析抖音 _ROUTER_DATA 失败: {e}"))?;
+
+    let item = root
+        .get("loaderData")
+        .and_then(|ld| ld.as_object())
+        .and_then(|obj| {
+            obj.values().find_map(|val| {
+                val.get("videoInfoRes")
+                    .and_then(|v| v.get("item_list"))
+                    .and_then(|arr| arr.as_array())
+                    .and_then(|arr| arr.first())
+                    .or_else(|| val.get("aweme_detail"))
+            })
+        })
+        .ok_or_else(|| "抖音分享页未返回可用视频详情（可能为私密/已删除或图文作品）".to_string())?;
+
+    let aweme_id = item
+        .get("aweme_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(aweme_id_fallback)
+        .to_string();
+
+    let title = item
+        .get("desc")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("抖音视频 {aweme_id}"));
+
+    let uploader = item
+        .get("author")
+        .and_then(|a| a.get("nickname"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+
+    let video = item.get("video");
+    let duration_ms = video
+        .and_then(|v| v.get("duration"))
+        .and_then(|d| d.as_u64())
+        .or_else(|| item.get("duration").and_then(|d| d.as_u64()));
+    let duration_seconds = duration_ms.map(|ms| if ms > 1000 { (ms + 500) / 1000 } else { ms });
+
+    let thumbnail = video
+        .and_then(|v| v.get("origin_cover").or_else(|| v.get("cover")))
+        .and_then(|c| c.get("url_list"))
+        .and_then(|arr| arr.as_array())
+        .and_then(|arr| arr.iter().find_map(|u| u.as_str()))
+        .map(|s| s.to_string());
+
+    let width = video
+        .and_then(|v| v.get("width"))
+        .and_then(|n| n.as_u64())
+        .map(|n| n as u32);
+    let height = video
+        .and_then(|v| v.get("height"))
+        .and_then(|n| n.as_u64())
+        .map(|n| n as u32);
+
+    let mut video_streams: Vec<DouyinStreamVariant> = Vec::new();
+    let mut seen_urls: Vec<String> = Vec::new();
+
+    // 1. 优先读取 bit_rate 档位数组（若服务端返回）
+    if let Some(br_list) = video
+        .and_then(|v| v.get("bit_rate"))
+        .and_then(|b| b.as_array())
+    {
+        for (idx, br) in br_list.iter().enumerate() {
+            let play = br.get("play_addr");
+            let url = play
+                .and_then(|p| p.get("url_list"))
+                .and_then(|arr| arr.as_array())
+                .and_then(|arr| arr.iter().find_map(|u| u.as_str()))
+                .map(|u| u.replace("/playwm/", "/play/"));
+            if let Some(u) = url {
+                if !u.is_empty() && !seen_urls.contains(&u) {
+                    let h = play
+                        .and_then(|p| p.get("height"))
+                        .and_then(|n| n.as_u64())
+                        .map(|n| n as u32)
+                        .or(height);
+                    let w = play
+                        .and_then(|p| p.get("width"))
+                        .and_then(|n| n.as_u64())
+                        .map(|n| n as u32)
+                        .or(width);
+                    let gear = br
+                        .get("gear_name")
+                        .and_then(|g| g.as_str())
+                        .unwrap_or("HD")
+                        .to_string();
+                    seen_urls.push(u.clone());
+                    video_streams.push(DouyinStreamVariant {
+                        format_id: format!("douyin_br_{idx}"),
+                        height: h,
+                        width: w,
+                        label: gear,
+                        url: u,
+                    });
+                }
+            }
+        }
+    }
+
+    // 2. 通过 play_addr.uri / url_list 构造 1080P 与 720P 无水印通道
+    let play_addr = video.and_then(|v| v.get("play_addr"));
+    let video_uri = play_addr
+        .and_then(|p| p.get("uri"))
+        .and_then(|u| u.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(uri) = video_uri {
+        let u1080 = format!("https://aweme.snssdk.com/aweme/v1/play/?video_id={uri}&ratio=1080p&line=0");
+        if !seen_urls.contains(&u1080) {
+            seen_urls.push(u1080.clone());
+            video_streams.push(DouyinStreamVariant {
+                format_id: "douyin_1080p".to_string(),
+                height: height.or(Some(1080)),
+                width,
+                label: "1080P 原画".to_string(),
+                url: u1080,
+            });
+        }
+        let u720 = format!("https://aweme.snssdk.com/aweme/v1/play/?video_id={uri}&ratio=720p&line=0");
+        if !seen_urls.contains(&u720) {
+            seen_urls.push(u720.clone());
+            video_streams.push(DouyinStreamVariant {
+                format_id: "douyin_720p".to_string(),
+                height: Some(720),
+                width: None,
+                label: "720P 高清".to_string(),
+                url: u720,
+            });
+        }
+    }
+
+    if let Some(url_list) = play_addr
+        .and_then(|p| p.get("url_list"))
+        .and_then(|arr| arr.as_array())
+    {
+        for raw in url_list.iter().filter_map(|u| u.as_str()) {
+            let u1080 = convert_douyin_play_url_watermark_free(raw, "1080p");
+            if !u1080.is_empty() && !seen_urls.contains(&u1080) {
+                seen_urls.push(u1080.clone());
+                video_streams.push(DouyinStreamVariant {
+                    format_id: "douyin_play_1080p".to_string(),
+                    height: height.or(Some(1080)),
+                    width,
+                    label: "1080P 备用".to_string(),
+                    url: u1080,
+                });
+            }
+        }
+    }
+
+    let music_url = item
+        .get("music")
+        .and_then(|m| m.get("play_url"))
+        .and_then(|p| p.get("url_list"))
+        .and_then(|arr| arr.as_array())
+        .and_then(|arr| arr.iter().find_map(|u| u.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+
+    if video_streams.is_empty() && music_url.is_none() {
+        return Err("抖音分享页未解析到可播放的音视频地址".to_string());
+    }
+
+    Ok(DouyinResolvedMedia {
+        aweme_id,
+        title,
+        uploader,
+        duration_seconds,
+        thumbnail,
+        video_streams,
+        music_url,
+    })
 }
 
 enum AttemptOutcome {
@@ -2094,8 +2789,8 @@ mod tests {
             false,
             false,
         );
-        assert!(yt_diag.contains("一键安装 Deno"));
-        assert!(yt_diag.contains("一键安装 FFmpeg"));
+        assert!(yt_diag.contains("JS 运行时"));
+        assert!(yt_diag.contains("内置 FFmpeg"));
 
         let bili_diag = diagnose_ytdlp_error(
             "bilibili",
@@ -2113,7 +2808,7 @@ mod tests {
     }
 
     #[test]
-    fn test_find_binary_bundled_and_managed_priority() {
+    fn test_find_bundled_binary_strictly_uses_resources_bin() {
         let dir = tempfile::tempdir().unwrap();
         let data_dir = dir.path().join("data");
         let res_dir = dir.path().join("res");
@@ -2129,17 +2824,83 @@ mod tests {
         } else {
             "turbolane-fake-tool"
         };
-        let bundled_tool = bundled_dir.join(exe_name);
-        std::fs::write(&bundled_tool, b"bundled").unwrap();
 
-        // 优先从安装包 resources/bin 找到内置工具
-        assert_eq!(engine.find_binary("turbolane-fake-tool", ""), Some(bundled_tool));
-
-        // 用户手动更新到 AppData/bin 后，更新版本优先于安装包内置版本
+        // 即使 AppData/bin 存在外部版本，find_bundled_binary 也只认安装包内置 resources/bin
         let managed_dir = data_dir.join("bin");
         std::fs::create_dir_all(&managed_dir).unwrap();
         let managed_tool = managed_dir.join(exe_name);
         std::fs::write(&managed_tool, b"managed").unwrap();
-        assert_eq!(engine.find_binary("turbolane-fake-tool", ""), Some(managed_tool));
+        assert_eq!(engine.find_bundled_binary("turbolane-fake-tool"), None);
+
+        let bundled_tool = bundled_dir.join(exe_name);
+        std::fs::write(&bundled_tool, b"bundled").unwrap();
+        assert_eq!(
+            engine.find_bundled_binary("turbolane-fake-tool"),
+            Some(bundled_tool.clone())
+        );
+        assert_eq!(
+            engine.find_binary("turbolane-fake-tool", ""),
+            Some(bundled_tool)
+        );
+    }
+
+    #[test]
+    fn test_douyin_aweme_id_and_ssr_router_data_parsing() {
+        assert_eq!(
+            extract_douyin_aweme_id("https://www.douyin.com/video/7711496701114060042").as_deref(),
+            Some("7711496701114060042")
+        );
+        assert_eq!(
+            extract_douyin_aweme_id(
+                "https://www.douyin.com/jingxuan?modal_id=7711496701114060042&foo=1"
+            )
+            .as_deref(),
+            Some("7711496701114060042")
+        );
+        assert_eq!(
+            extract_douyin_aweme_id("https://www.iesdouyin.com/share/video/7711496701114060042/")
+                .as_deref(),
+            Some("7711496701114060042")
+        );
+        assert!(is_douyin_short_link("https://v.douyin.com/Nid-fFF_sdI/"));
+        assert_eq!(
+            extract_douyin_aweme_id("https://v5-dy.zjcdn.com/direct/video.mp4"),
+            None
+        );
+
+        let wm_url = "https://aweme.snssdk.com/aweme/v1/playwm/?line=0&ratio=720p&video_id=v0300fg10000dc2bpe7og65qrva2m8n0";
+        let clean_url = convert_douyin_play_url_watermark_free(wm_url, "1080p");
+        assert!(clean_url.contains("/aweme/v1/play/"));
+        assert!(!clean_url.contains("/playwm/"));
+        assert!(clean_url.contains("ratio=1080p"));
+
+        let html = r#"<html><script>window._ROUTER_DATA = {"loaderData":{"video_(id)/page":{"videoInfoRes":{"item_list":[{"aweme_id":"7711496701114060042","desc":"《千千阙歌》深度解析 {带花括号}","author":{"nickname":"星河摆渡人"},"video":{"duration":397851,"width":1920,"height":1080,"cover":{"url_list":["https://cdn.example/cover.webp"]},"play_addr":{"uri":"v0300fg10000dc2bpe7og65qrva2m8n0","url_list":["https://aweme.snssdk.com/aweme/v1/playwm/?line=0&ratio=720p&video_id=v0300fg10000dc2bpe7og65qrva2m8n0"]}}}]}}}};</script></html>"#;
+        let json_str = extract_json_object_after(html, "_ROUTER_DATA").unwrap();
+        let resolved = parse_douyin_router_data_json("7711496701114060042", json_str).unwrap();
+        assert_eq!(resolved.aweme_id, "7711496701114060042");
+        assert_eq!(resolved.title, "《千千阙歌》深度解析 {带花括号}");
+        assert_eq!(resolved.uploader.as_deref(), Some("星河摆渡人"));
+        assert_eq!(resolved.duration_seconds, Some(398));
+        assert!(resolved.video_streams.len() >= 2);
+
+        let cands_best = resolved.pick_candidate_urls(Some("best"), false);
+        assert!(cands_best[0].contains("ratio=1080p"));
+        assert!(!cands_best[0].contains("playwm"));
+
+        let cands_720 = resolved.pick_candidate_urls(Some("720"), false);
+        assert!(cands_720[0].contains("ratio=720p"));
+
+        let probe = resolved.into_probe_result("https://www.douyin.com/video/7711496701114060042");
+        assert_eq!(probe.site, "douyin");
+        assert_eq!(probe.extractor, "DouyinSSR");
+        assert!(probe.formats.iter().any(|f| f.format_id == "douyin_1080p"));
+
+        let diag = diagnose_ytdlp_error(
+            "douyin",
+            "ERROR: [Douyin] 7711496701114060042: Fresh cookies (not necessarily logged in) are needed",
+            true,
+            true,
+        );
+        assert!(diag.contains("国内站点自动直连"));
     }
 }

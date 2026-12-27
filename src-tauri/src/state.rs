@@ -53,7 +53,8 @@ pub struct AppState {
 impl AppState {
     pub fn initialize(data_dir: PathBuf) -> Result<Arc<Self>, String> {
         let db = Database::open(&data_dir.join("turbolane.db"))?;
-        let settings = db.load_settings();
+        let mut settings = db.load_settings();
+        settings.auto_start = crate::bridge::autostart::is_autostart_enabled();
 
         let disk_io = DiskIoEngine::new(128);
         let buffer_pool = BufferPool::new(
@@ -1574,7 +1575,18 @@ impl AppState {
         self.settings.lock().unwrap().clone()
     }
 
+    pub fn get_settings_synced(&self) -> AppSettings {
+        let os_enabled = crate::bridge::autostart::is_autostart_enabled();
+        let mut guard = self.settings.lock().unwrap();
+        guard.auto_start = os_enabled;
+        guard.clone()
+    }
+
     pub fn update_settings(&self, new_settings: AppSettings) -> Result<AppSettings, String> {
+        let prev_auto_start = self.settings.lock().unwrap().auto_start;
+        if new_settings.auto_start != prev_auto_start {
+            crate::bridge::autostart::set_autostart_enabled(new_settings.auto_start)?;
+        }
         self.buffer_pool
             .reconfigure(new_settings.buffer_pool_mb, new_settings.block_size_mb);
         self.rate_limiter.update_limits_kbps(

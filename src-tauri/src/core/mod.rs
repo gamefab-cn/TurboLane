@@ -211,6 +211,8 @@ fn default_media_quality() -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
+    #[serde(default)]
+    pub auto_start: bool,
     pub download_dir: String,
     pub max_concurrent_tasks: u32,
     pub default_threads: u32,
@@ -265,6 +267,7 @@ impl Default for AppSettings {
             .to_string_lossy()
             .to_string();
         Self {
+            auto_start: false,
             download_dir,
             max_concurrent_tasks: 5,
             default_threads: 8,

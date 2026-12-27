@@ -122,6 +122,7 @@ export interface DownloadTask {
 }
 
 export interface AppSettings {
+  autoStart: boolean;
   downloadDir: string;
   maxConcurrentTasks: number;
   defaultThreads: number;

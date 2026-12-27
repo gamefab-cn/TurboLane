@@ -424,7 +424,7 @@ pub async fn refresh_task_link(
 
 #[tauri::command]
 pub fn get_settings(state: State<'_, Arc<AppState>>) -> AppSettings {
-    state.get_settings()
+    state.get_settings_synced()
 }
 
 #[tauri::command]

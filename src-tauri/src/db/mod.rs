@@ -631,4 +631,34 @@ mod tests {
         assert_eq!(loaded_u[0].status, "paused");
         assert_eq!(loaded_u[0].upload_speed, 0);
     }
+
+    #[test]
+    fn test_db_settings_autostart_roundtrip_and_legacy_compat() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("turbolane.db")).unwrap();
+
+        // 默认关闭
+        let default_s = db.load_settings();
+        assert!(!default_s.auto_start);
+
+        // 保存开启状态并回读
+        let mut enabled_s = default_s.clone();
+        enabled_s.auto_start = true;
+        db.save_settings(&enabled_s).unwrap();
+        assert!(db.load_settings().auto_start);
+
+        // 兼容旧版缺少 autoStart 字段的 JSON
+        let mut legacy_val = serde_json::to_value(&enabled_s).unwrap();
+        legacy_val.as_object_mut().unwrap().remove("autoStart");
+        let legacy_json = serde_json::to_string(&legacy_val).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE settings SET value_json = ?1 WHERE key = 'app_settings'",
+                params![legacy_json],
+            )
+            .unwrap();
+        }
+        assert!(!db.load_settings().auto_start);
+    }
 }
