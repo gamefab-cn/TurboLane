@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { getVersion } from "@tauri-apps/api/app";
 import { listen } from "@tauri-apps/api/event";
 import {
   ArrowDown,
@@ -448,6 +449,13 @@ export function App() {
 
   useEffect(() => {
     if (!inTauri) return;
+    getVersion()
+      .then((ver) => {
+        if (ver) {
+          document.title = `TurboLane 极道 v${ver}`;
+        }
+      })
+      .catch(() => {});
     api.getSettings().then(setSettings).catch(() => {});
     api.getBrowserIntegrationStatus().then(setIntegration).catch(() => {});
     api.getMediaToolchainStatus().then(setMediaToolchain).catch(() => {});

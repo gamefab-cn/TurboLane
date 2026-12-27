@@ -179,13 +179,19 @@ pub fn run() {
                 });
             }
 
+            // 窗口左上角标题栏自动附带当前版本号，便于直观确认运行版本
+            let app_title = format!("TurboLane 极道 v{}", env!("CARGO_PKG_VERSION"));
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.set_title(&app_title);
+            }
+
             // 系统托盘（最小化常驻、快速唤起与退出）
             if let Ok(show_item) = MenuItem::with_id(app, "show", "显示 TurboLane", true, None::<&str>) {
                 if let Ok(quit_item) = MenuItem::with_id(app, "quit", "退出", true, None::<&str>) {
                     if let Ok(menu) = Menu::with_items(app, &[&show_item, &quit_item]) {
                         let mut tray_builder = TrayIconBuilder::new()
                             .menu(&menu)
-                            .tooltip("TurboLane 极道下载器")
+                            .tooltip(&app_title)
                             .on_menu_event(|app, event| match event.id.as_ref() {
                                 "show" => {
                                     if let Some(win) = app.get_webview_window("main") {

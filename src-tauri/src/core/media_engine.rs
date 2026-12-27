@@ -1387,104 +1387,62 @@ impl MediaEngine {
 
         // 抖音 PC Web 接口受 Argus 网关风控限制，上游 yt-dlp 会固定报错 "Fresh cookies are needed"；
         // 优先走内置移动端分享页 SSR 免 Cookie 无水印直链通道，拿到真实 CDN MP4/音频后交给下载器执行。
+        let mut douyin_ssr_err: Option<String> = None;
         if site == "douyin" && is_douyin_page_or_short_url(&task_snapshot.url) {
-            if let Ok(resolved) = self.resolve_douyin_media(&task_snapshot.url, &net_opts).await {
-                let needs_title = effective_snapshot.name.trim().is_empty()
-                    || effective_snapshot.name == "在线音视频任务"
-                    || effective_snapshot.name.starts_with("http");
-                if needs_title && !resolved.title.trim().is_empty() {
-                    let clean_title = sanitize_filename(&resolved.title);
-                    effective_snapshot.name = clean_title.clone();
-                    output_template = build_output_template(&clean_title);
-                    let mut guard = tasks.lock().unwrap();
-                    if let Some(t) = guard.get_mut(&task_id) {
-                        t.name = clean_title;
-                        if t.media_thumbnail.is_none() {
-                            t.media_thumbnail = resolved.thumbnail.clone();
-                        }
-                        if t.media_duration.is_none() {
-                            t.media_duration = resolved.duration_seconds;
-                        }
-                        t.updated_at = chrono::Utc::now().timestamp();
-                        let _ = self.db.upsert_task(t);
-                    }
-                }
-                if output_template.contains("%(title)") {
-                    output_template = format!("douyin_{}.%(ext)s", resolved.aweme_id);
-                }
-
-                let is_audio_request = task_snapshot.media_audio_only
-                    || matches!(
-                        task_snapshot
-                            .media_format
-                            .as_deref()
-                            .unwrap_or("")
-                            .trim()
-                            .to_ascii_lowercase()
-                            .as_str(),
-                        "audio" | "audio_m4a" | "audio_mp3" | "douyin_audio"
-                    );
-
-                let candidate_urls = resolved.pick_candidate_urls(
-                    task_snapshot.media_format.as_deref(),
-                    is_audio_request,
-                );
-                let douyin_format_args = if is_audio_request {
-                    format_args.clone()
-                } else {
-                    vec!["-f".to_string(), "best".to_string()]
-                };
-
-                let mut douyin_last_err: Option<String> = None;
-                for cand_url in candidate_urls {
-                    if cancel.is_cancelled() {
-                        drop(cookie_guard);
+            match self.resolve_douyin_media(&task_snapshot.url, &net_opts).await {
+                Ok(resolved) => {
+                    let needs_title = effective_snapshot.name.trim().is_empty()
+                        || effective_snapshot.name == "在线音视频任务"
+                        || effective_snapshot.name.starts_with("http");
+                    if needs_title && !resolved.title.trim().is_empty() {
+                        let clean_title = sanitize_filename(&resolved.title);
+                        effective_snapshot.name = clean_title.clone();
+                        output_template = build_output_template(&clean_title);
                         let mut guard = tasks.lock().unwrap();
                         if let Some(t) = guard.get_mut(&task_id) {
-                            t.download_speed = 0;
-                            t.disk_write_speed = 0;
-                            t.active_threads = 0;
-                            t.eta_seconds = None;
+                            t.name = clean_title;
+                            if t.media_thumbnail.is_none() {
+                                t.media_thumbnail = resolved.thumbnail.clone();
+                            }
+                            if t.media_duration.is_none() {
+                                t.media_duration = resolved.duration_seconds;
+                            }
+                            t.updated_at = chrono::Utc::now().timestamp();
+                            let _ = self.db.upsert_task(t);
                         }
-                        return;
+                    }
+                    if output_template.contains("%(title)") {
+                        output_template = format!("douyin_{}.%(ext)s", resolved.aweme_id);
                     }
 
-                    let direct_url = self.resolve_douyin_redirect_url(&cand_url, &net_opts).await;
-                    let mut attempt_snapshot = effective_snapshot.clone();
-                    attempt_snapshot.url = direct_url;
-                    attempt_snapshot.headers.clear();
-                    attempt_snapshot
-                        .headers
-                        .insert("User-Agent".to_string(), DOUYIN_MOBILE_UA.to_string());
-                    attempt_snapshot
-                        .headers
-                        .insert("Referer".to_string(), "https://www.douyin.com/".to_string());
+                    let is_audio_request = task_snapshot.media_audio_only
+                        || matches!(
+                            task_snapshot
+                                .media_format
+                                .as_deref()
+                                .unwrap_or("")
+                                .trim()
+                                .to_ascii_lowercase()
+                                .as_str(),
+                            "audio" | "audio_m4a" | "audio_mp3" | "douyin_audio"
+                        );
 
-                    match self
-                        .execute_ytdlp_attempt(
-                            &ytdlp_bin,
-                            ffmpeg_bin.as_deref(),
-                            &task_id,
-                            &attempt_snapshot,
-                            "generic",
-                            &output_template,
-                            &douyin_format_args,
-                            None,
-                            &net_opts,
-                            js_runtime.as_ref(),
-                            max_download_speed_kbps,
-                            &[],
-                            net_opts.direct_cn_sites,
-                            &tasks,
-                            &cancel,
-                        )
-                        .await
-                    {
-                        AttemptOutcome::Completed => {
-                            drop(cookie_guard);
-                            return;
-                        }
-                        AttemptOutcome::Cancelled => {
+                    let candidate_urls = resolved.pick_candidate_urls(
+                        task_snapshot.media_format.as_deref(),
+                        is_audio_request,
+                    );
+                    let douyin_format_args = if is_audio_request {
+                        format_args.clone()
+                    } else {
+                        Vec::new()
+                    };
+                    // 抖音 CDN 直链免 Cookie，清空 cookies_browser 避免 Windows Chrome/Edge Cookie 锁库或 DPAPI 报错
+                    let mut douyin_net_opts = net_opts.clone();
+                    douyin_net_opts.cookies_browser.clear();
+
+                    let mut douyin_last_err: Option<String> = None;
+                    for cand_url in candidate_urls {
+                        if cancel.is_cancelled() {
                             drop(cookie_guard);
                             let mut guard = tasks.lock().unwrap();
                             if let Some(t) = guard.get_mut(&task_id) {
@@ -1495,18 +1453,70 @@ impl MediaEngine {
                             }
                             return;
                         }
-                        AttemptOutcome::Failed(e) => {
-                            douyin_last_err = Some(e);
+
+                        let direct_url =
+                            self.resolve_douyin_redirect_url(&cand_url, &douyin_net_opts).await;
+                        let mut attempt_snapshot = effective_snapshot.clone();
+                        attempt_snapshot.url = direct_url;
+                        attempt_snapshot.headers.clear();
+                        attempt_snapshot
+                            .headers
+                            .insert("User-Agent".to_string(), DOUYIN_MOBILE_UA.to_string());
+                        attempt_snapshot
+                            .headers
+                            .insert("Referer".to_string(), "https://www.douyin.com/".to_string());
+
+                        match self
+                            .execute_ytdlp_attempt(
+                                &ytdlp_bin,
+                                ffmpeg_bin.as_deref(),
+                                &task_id,
+                                &attempt_snapshot,
+                                "generic",
+                                &output_template,
+                                &douyin_format_args,
+                                None,
+                                &douyin_net_opts,
+                                js_runtime.as_ref(),
+                                max_download_speed_kbps,
+                                &[],
+                                douyin_net_opts.direct_cn_sites,
+                                &tasks,
+                                &cancel,
+                            )
+                            .await
+                        {
+                            AttemptOutcome::Completed => {
+                                drop(cookie_guard);
+                                return;
+                            }
+                            AttemptOutcome::Cancelled => {
+                                drop(cookie_guard);
+                                let mut guard = tasks.lock().unwrap();
+                                if let Some(t) = guard.get_mut(&task_id) {
+                                    t.download_speed = 0;
+                                    t.disk_write_speed = 0;
+                                    t.active_threads = 0;
+                                    t.eta_seconds = None;
+                                }
+                                return;
+                            }
+                            AttemptOutcome::Failed(e) => {
+                                douyin_last_err = Some(e);
+                            }
                         }
                     }
-                }
 
-                if let Some(err) = douyin_last_err {
-                    drop(cookie_guard);
-                    let diagnosed =
-                        diagnose_ytdlp_error(&site, &err, has_ffmpeg, js_runtime.is_some());
-                    self.mark_error(&task_id, &tasks, diagnosed);
-                    return;
+                    if let Some(err) = douyin_last_err {
+                        drop(cookie_guard);
+                        let diagnosed =
+                            diagnose_ytdlp_error(&site, &err, has_ffmpeg, js_runtime.is_some());
+                        self.mark_error(&task_id, &tasks, diagnosed);
+                        return;
+                    }
+                }
+                Err(err) => {
+                    douyin_ssr_err = Some(err);
                 }
             }
         }
@@ -1596,8 +1606,11 @@ impl MediaEngine {
             }
             AttemptOutcome::Completed => {}
             AttemptOutcome::Failed(raw_err) => {
-                let diagnosed =
+                let mut diagnosed =
                     diagnose_ytdlp_error(&site, &raw_err, has_ffmpeg, js_runtime.is_some());
+                if let Some(ssr_err) = douyin_ssr_err {
+                    diagnosed = format!("抖音免 Cookie 解析失败（{ssr_err}）；回退引擎报错：{diagnosed}");
+                }
                 self.mark_error(&task_id, &tasks, diagnosed);
             }
         }
@@ -1914,6 +1927,26 @@ impl MediaEngine {
         raw_url: &str,
         net_opts: &MediaNetworkOptions,
     ) -> Result<DouyinResolvedMedia, String> {
+        match self.resolve_douyin_media_once(raw_url, net_opts).await {
+            Ok(media) => Ok(media),
+            Err(first_err) => {
+                if !net_opts.proxy_url.trim().is_empty() {
+                    let mut alt_opts = net_opts.clone();
+                    alt_opts.direct_cn_sites = !net_opts.direct_cn_sites;
+                    if let Ok(media) = self.resolve_douyin_media_once(raw_url, &alt_opts).await {
+                        return Ok(media);
+                    }
+                }
+                Err(first_err)
+            }
+        }
+    }
+
+    async fn resolve_douyin_media_once(
+        &self,
+        raw_url: &str,
+        net_opts: &MediaNetworkOptions,
+    ) -> Result<DouyinResolvedMedia, String> {
         let client = Self::build_douyin_http_client(net_opts, true)?;
 
         let aweme_id = if let Some(id) = extract_douyin_aweme_id(raw_url) {
@@ -2194,7 +2227,7 @@ pub fn extract_douyin_aweme_id(raw_url: &str) -> Option<String> {
     for win in segments.windows(2) {
         if matches!(
             win[0].to_ascii_lowercase().as_str(),
-            "video" | "note" | "slides"
+            "video" | "note" | "slides" | "jingxuan" | "aweme"
         ) {
             let cand = win[1].trim();
             if cand.len() >= 10 && cand.chars().all(|c| c.is_ascii_digit()) {
@@ -2861,6 +2894,11 @@ mod tests {
             extract_douyin_aweme_id("https://www.iesdouyin.com/share/video/7711496701114060042/")
                 .as_deref(),
             Some("7711496701114060042")
+        );
+        assert_eq!(
+            extract_douyin_aweme_id("https://www.douyin.com/jingxuan/7718106415562296585")
+                .as_deref(),
+            Some("7718106415562296585")
         );
         assert!(is_douyin_short_link("https://v.douyin.com/Nid-fFF_sdI/"));
         assert_eq!(
