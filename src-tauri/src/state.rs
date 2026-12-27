@@ -1558,6 +1558,18 @@ impl AppState {
         crate::bridge::installer::reveal_in_file_manager(&save_path, &save_dir)
     }
 
+    /// 解析已完成下载任务对应的可打开本地路径（仅允许打开已完成任务）
+    pub fn resolve_openable_task_path(&self, task_id: &str) -> Result<PathBuf, String> {
+        let task = {
+            let guard = self.tasks.lock().unwrap();
+            let Some(task) = guard.get(task_id) else {
+                return Err("任务不存在".to_string());
+            };
+            task.clone()
+        };
+        resolve_completed_task_open_path(&task)
+    }
+
     pub fn get_settings(&self) -> AppSettings {
         self.settings.lock().unwrap().clone()
     }
@@ -1946,10 +1958,151 @@ impl AppState {
     }
 }
 
+fn resolve_completed_task_open_path(task: &DownloadTask) -> Result<PathBuf, String> {
+    if task.status != TaskStatus::Completed {
+        return Err("任务尚未下载完成，无法打开文件".to_string());
+    }
+
+    let save_path_trimmed = task.save_path.trim();
+    let save_dir_trimmed = task.save_dir.trim();
+    let save_path = PathBuf::from(save_path_trimmed);
+    let save_dir = PathBuf::from(save_dir_trimmed);
+
+    // 1. 优先打开已落盘的精确文件路径（覆盖 HTTP / Telegram / Media 等单文件任务）
+    if !save_path_trimmed.is_empty() && save_path.is_file() {
+        return Ok(save_path);
+    }
+
+    // 2. BT / 磁力任务：单文件直接打开该文件，多文件则打开任务目录（回退至保存目录）
+    if matches!(task.kind, TaskKind::Magnet | TaskKind::Torrent) {
+        if !save_dir_trimmed.is_empty() {
+            let selected_files: Vec<_> = task.files.iter().filter(|f| f.selected).collect();
+            let target_files = if selected_files.is_empty() {
+                task.files.iter().collect::<Vec<_>>()
+            } else {
+                selected_files
+            };
+
+            if target_files.len() == 1 {
+                let rel = target_files[0].path.trim();
+                if !rel.is_empty() {
+                    let direct = save_dir.join(rel);
+                    if direct.is_file() {
+                        return Ok(direct);
+                    }
+                    let task_name = task.name.trim();
+                    if !task_name.is_empty() {
+                        let nested = save_dir.join(task_name).join(rel);
+                        if nested.is_file() {
+                            return Ok(nested);
+                        }
+                    }
+                }
+                return Err("目标文件不存在，可能已被移动或删除".to_string());
+            }
+
+            if target_files.len() > 1 {
+                let task_name = task.name.trim();
+                if !task_name.is_empty() {
+                    let torrent_dir = save_dir.join(task_name);
+                    if torrent_dir.is_dir() {
+                        return Ok(torrent_dir);
+                    }
+                }
+                let first_seg = target_files[0].path.split('/').next().unwrap_or("").trim();
+                if !first_seg.is_empty()
+                    && target_files
+                        .iter()
+                        .all(|f| f.path.split('/').next().map(str::trim) == Some(first_seg))
+                {
+                    let shared_dir = save_dir.join(first_seg);
+                    if shared_dir.is_dir() {
+                        return Ok(shared_dir);
+                    }
+                }
+            }
+        }
+        if !save_path_trimmed.is_empty() && save_path.is_dir() {
+            return Ok(save_path);
+        }
+        if !save_dir_trimmed.is_empty() && save_dir.is_dir() {
+            return Ok(save_dir);
+        }
+    }
+
+    // 3. 在线音视频任务若未回写精确 save_path（仍等于 save_dir），尝试按文件名或目录打开
+    if task.kind == TaskKind::Media && !save_dir_trimmed.is_empty() {
+        let task_name = task.name.trim();
+        if !task_name.is_empty() {
+            let candidate = save_dir.join(task_name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+        if save_path_trimmed == save_dir_trimmed && save_dir.is_dir() {
+            return Ok(save_dir);
+        }
+    }
+
+    Err("目标文件不存在，可能已被移动或删除".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::bridge::native_host;
+    use crate::core::TaskFileEntry;
+
+    fn make_test_task(
+        kind: TaskKind,
+        status: TaskStatus,
+        name: &str,
+        save_dir: &str,
+        save_path: &str,
+    ) -> DownloadTask {
+        DownloadTask {
+            id: "task-1".to_string(),
+            kind,
+            name: name.to_string(),
+            url: "https://example.com/file.bin".to_string(),
+            save_dir: save_dir.to_string(),
+            save_path: save_path.to_string(),
+            total_size: 1024,
+            downloaded_size: 1024,
+            uploaded_size: 0,
+            download_speed: 0,
+            upload_speed: 0,
+            disk_write_speed: 0,
+            eta_seconds: Some(0),
+            status,
+            error_message: None,
+            threads: 4,
+            active_threads: 0,
+            supports_range: true,
+            etag: None,
+            last_modified: None,
+            headers: HashMap::new(),
+            segments: Vec::new(),
+            chunk_map: vec![ChunkCellState::Flushed; 100],
+            speed_history: Vec::new(),
+            buffered_bytes: 0,
+            info_hash: None,
+            is_private: false,
+            sequential: false,
+            peers: 0,
+            seeds: 0,
+            files: Vec::new(),
+            trackers: Vec::new(),
+            media_site: None,
+            media_format: None,
+            media_audio_only: false,
+            media_thumbnail: None,
+            media_duration: None,
+            media_formats: Vec::new(),
+            created_at: 1,
+            updated_at: 1,
+        }
+    }
 
     #[test]
     fn test_app_state_and_ipc_initialize_on_sync_thread() {
@@ -1966,6 +2119,98 @@ mod tests {
             async move { st.handle_ipc_message(msg).await }
         });
         assert!(started);
+    }
+
+    #[test]
+    fn test_resolve_completed_task_open_path_http_and_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("ZCode-4.2.1-win-x64.exe");
+        std::fs::write(&file, b"binary").unwrap();
+
+        let dir_str = dir.path().to_string_lossy().to_string();
+        let file_str = file.to_string_lossy().to_string();
+
+        let incomplete = make_test_task(
+            TaskKind::Http,
+            TaskStatus::Downloading,
+            "ZCode-4.2.1-win-x64.exe",
+            &dir_str,
+            &file_str,
+        );
+        assert!(resolve_completed_task_open_path(&incomplete).is_err());
+
+        let completed = make_test_task(
+            TaskKind::Http,
+            TaskStatus::Completed,
+            "ZCode-4.2.1-win-x64.exe",
+            &dir_str,
+            &file_str,
+        );
+        assert_eq!(resolve_completed_task_open_path(&completed).unwrap(), file);
+
+        std::fs::remove_file(&file).unwrap();
+        assert!(resolve_completed_task_open_path(&completed).is_err());
+    }
+
+    #[test]
+    fn test_resolve_completed_task_open_path_bt_single_and_multi_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir_str = dir.path().to_string_lossy().to_string();
+
+        // 单文件 BT 任务直接定位到该文件
+        let single_file = dir.path().join("movie.mkv");
+        std::fs::write(&single_file, b"video").unwrap();
+        let mut single_bt = make_test_task(
+            TaskKind::Magnet,
+            TaskStatus::Completed,
+            "movie.mkv",
+            &dir_str,
+            &dir_str,
+        );
+        single_bt.files = vec![TaskFileEntry {
+            index: 0,
+            path: "movie.mkv".to_string(),
+            size: 5,
+            downloaded: 5,
+            selected: true,
+        }];
+        assert_eq!(
+            resolve_completed_task_open_path(&single_bt).unwrap(),
+            single_file
+        );
+
+        // 多文件 BT 任务打开对应任务文件夹
+        let pack_dir = dir.path().join("pack");
+        std::fs::create_dir_all(&pack_dir).unwrap();
+        std::fs::write(pack_dir.join("a.mkv"), b"a").unwrap();
+        std::fs::write(pack_dir.join("b.srt"), b"b").unwrap();
+        let mut multi_bt = make_test_task(
+            TaskKind::Torrent,
+            TaskStatus::Completed,
+            "pack",
+            &dir_str,
+            &dir_str,
+        );
+        multi_bt.files = vec![
+            TaskFileEntry {
+                index: 0,
+                path: "pack/a.mkv".to_string(),
+                size: 1,
+                downloaded: 1,
+                selected: true,
+            },
+            TaskFileEntry {
+                index: 1,
+                path: "pack/b.srt".to_string(),
+                size: 1,
+                downloaded: 1,
+                selected: true,
+            },
+        ];
+        assert_eq!(
+            resolve_completed_task_open_path(&multi_bt).unwrap(),
+            pack_dir
+        );
     }
 }
 

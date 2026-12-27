@@ -166,7 +166,7 @@ jobs:
         with:
           name: ${{ matrix.artifact_name }}
           path: ${{ matrix.bundle_paths }}
-          if-no-files-found: warn
+          if-no-files-found: error
 
   publish-release:
     name: Publish GitHub Release
@@ -180,8 +180,26 @@ jobs:
           path: release-artifacts
           merge-multiple: true
 
-      - name: List release assets
-        run: ls -lh release-artifacts/
+      - name: Flatten release assets
+        run: |
+          set -euo pipefail
+          rm -rf release-upload
+          mkdir -p release-upload
+          find release-artifacts -type f -print0 | while IFS= read -r -d '' file; do
+            base="$(basename "$file")"
+            if [ -e "release-upload/$base" ]; then
+              echo "Duplicate release asset name detected: $base ($file)" >&2
+              exit 1
+            fi
+            cp -v "$file" "release-upload/$base"
+          done
+          count=$(find release-upload -maxdepth 1 -type f | wc -l)
+          echo "Total flattened release assets: $count"
+          ls -lh release-upload/
+          if [ "$count" -lt 2 ]; then
+            echo "Expected multi-platform desktop installers in addition to the browser extension." >&2
+            exit 1
+          fi
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -189,4 +207,5 @@ jobs:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
           name: TurboLane ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
           generate_release_notes: true
-          files: release-artifacts/*
+          fail_on_unmatched_files: true
+          files: release-upload/*

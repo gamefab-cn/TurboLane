@@ -1011,15 +1011,21 @@ export const SettingsModal: React.FC<{
   settings: AppSettings;
   onClose: () => void;
   onSave: (next: AppSettings) => Promise<void>;
-  onDownloadUpdateAsset?: (url: string, filename: string) => Promise<void>;
+  onDownloadUpdateAsset?: (
+    url: string,
+    filename: string,
+    autoInstall: boolean
+  ) => Promise<void>;
 }> = ({ settings, onClose, onSave, onDownloadUpdateAsset }) => {
   const inTauri = isTauriRuntime();
   const [form, setForm] = useState<AppSettings>({ ...settings });
   const [saving, setSaving] = useState(false);
 
-  const [currentVersion, setCurrentVersion] = useState("0.2.3");
+  const [currentVersion, setCurrentVersion] = useState("0.2.4");
   const [checkingUpdate, setCheckingUpdate] = useState(false);
-  const [downloadingUpdate, setDownloadingUpdate] = useState(false);
+  const [downloadingMode, setDownloadingMode] = useState<
+    "download" | "install" | null
+  >(null);
   const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
 
@@ -1060,19 +1066,20 @@ export const SettingsModal: React.FC<{
     }
   };
 
-  const handleDownloadAsset = async () => {
+  const handleDownloadAsset = async (autoInstall: boolean) => {
     if (!updateInfo?.assetDownloadUrl || !onDownloadUpdateAsset) return;
-    setDownloadingUpdate(true);
+    setDownloadingMode(autoInstall ? "install" : "download");
     setUpdateError(null);
     try {
       await onDownloadUpdateAsset(
         updateInfo.assetDownloadUrl,
-        updateInfo.assetName || `TurboLane-${updateInfo.tagName}`
+        updateInfo.assetName || `TurboLane-${updateInfo.tagName}`,
+        autoInstall
       );
     } catch (e) {
       setUpdateError(String(e));
     } finally {
-      setDownloadingUpdate(false);
+      setDownloadingMode(null);
     }
   };
 
@@ -1410,6 +1417,23 @@ export const SettingsModal: React.FC<{
                 </div>
               )}
 
+              {updateInfo.assetDownloadUrl && updateInfo.assetName ? (
+                <div className="text-[11.5px] text-[#9fb0cc] flex items-center justify-between gap-2">
+                  <span className="truncate font-mono" title={updateInfo.assetName}>
+                    适配安装包: {updateInfo.assetName}
+                  </span>
+                  {updateInfo.assetSize && (
+                    <span className="shrink-0 tabular-nums text-[#7c8ba4]">
+                      {formatBytes(updateInfo.assetSize)}
+                    </span>
+                  )}
+                </div>
+              ) : (
+                <div className="text-[11.5px] text-amber-300/90">
+                  未在当前发布页检测到适配本系统的安装包，可点击「打开发布页」手动查看。
+                </div>
+              )}
+
               <div className="flex flex-wrap items-center justify-end gap-2 pt-0.5">
                 <button
                   type="button"
@@ -1420,25 +1444,40 @@ export const SettingsModal: React.FC<{
                   打开发布页
                 </button>
                 {updateInfo.assetDownloadUrl && onDownloadUpdateAsset && (
-                  <button
-                    type="button"
-                    disabled={downloadingUpdate}
-                    onClick={handleDownloadAsset}
-                    className="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-60 text-white text-[11.5px] font-medium inline-flex items-center gap-1.5 cursor-pointer"
-                  >
-                    {downloadingUpdate ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <Download className="w-3.5 h-3.5" />
-                    )}
-                    {downloadingUpdate
-                      ? "正在创建下载..."
-                      : `高速下载安装包${
-                          updateInfo.assetSize
-                            ? ` (${formatBytes(updateInfo.assetSize)})`
-                            : ""
-                        }`}
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      disabled={downloadingMode !== null}
+                      onClick={() => handleDownloadAsset(false)}
+                      className="px-2.5 py-1.5 rounded-lg bg-[#17263d] hover:bg-[#203454] disabled:opacity-60 border border-[#2d4468] text-sky-200 text-[11.5px] font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      {downloadingMode === "download" ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Download className="w-3.5 h-3.5" />
+                      )}
+                      {downloadingMode === "download" ? "正在创建下载..." : "仅下载安装包"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={downloadingMode !== null}
+                      onClick={() => handleDownloadAsset(true)}
+                      className="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-60 text-white text-[11.5px] font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      {downloadingMode === "install" ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Download className="w-3.5 h-3.5" />
+                      )}
+                      {downloadingMode === "install"
+                        ? "正在下载安装包..."
+                        : `${updateInfo.hasUpdate ? "下载并安装" : "重新下载并安装"}${
+                            updateInfo.assetSize
+                              ? ` (${formatBytes(updateInfo.assetSize)})`
+                              : ""
+                          }`}
+                    </button>
+                  </>
                 )}
               </div>
             </div>

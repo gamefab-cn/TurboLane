@@ -37,6 +37,7 @@ interface TaskTableProps {
   onOpenFileSelection: (task: DownloadTask) => void;
   onOpenRefreshLink: (task: DownloadTask) => void;
   onOpenTaskFolder: (task: DownloadTask) => void;
+  onOpenTaskFile: (task: DownloadTask) => void;
   onRetryTask?: (task: DownloadTask) => void;
   onDeleteTask: (task: DownloadTask) => void;
 }
@@ -168,6 +169,7 @@ export const TaskTable: React.FC<TaskTableProps> = ({
   onOpenFileSelection,
   onOpenRefreshLink,
   onOpenTaskFolder,
+  onOpenTaskFile,
   onRetryTask,
   onDeleteTask,
 }) => {
@@ -220,7 +222,13 @@ export const TaskTable: React.FC<TaskTableProps> = ({
               <div
                 key={task.id}
                 onClick={() => onSelectTask(task.id)}
-                className={`group grid grid-cols-[36px_minmax(190px,2.2fr)_88px_minmax(150px,1.5fr)_96px_118px_92px_64px] items-center px-3 py-3 text-[13px] transition-colors cursor-pointer ${
+                onDoubleClick={() => {
+                  if (task.status === "completed") {
+                    onOpenTaskFile(task);
+                  }
+                }}
+                title={task.status === "completed" ? "双击打开文件" : undefined}
+                className={`group grid grid-cols-[36px_minmax(190px,2.2fr)_88px_minmax(150px,1.5fr)_96px_118px_92px_64px] items-center px-3 py-3 text-[13px] transition-colors cursor-pointer select-none ${
                   isSelected
                     ? "bg-[#192438] shadow-[inset_0_0_0_1px_rgba(59,130,246,0.65)]"
                     : "hover:bg-[#171e2d]"
@@ -233,6 +241,7 @@ export const TaskTable: React.FC<TaskTableProps> = ({
                     e.stopPropagation();
                     onToggleCheck(task.id);
                   }}
+                  onDoubleClick={(e) => e.stopPropagation()}
                 >
                   <button
                     type="button"
@@ -254,7 +263,11 @@ export const TaskTable: React.FC<TaskTableProps> = ({
                   </div>
                   <span
                     className="truncate text-[#e6edf3] font-medium"
-                    title={task.name}
+                    title={
+                      task.status === "completed"
+                        ? `${task.name}（双击打开）`
+                        : task.name
+                    }
                   >
                     {task.name}
                   </span>
@@ -362,7 +375,10 @@ export const TaskTable: React.FC<TaskTableProps> = ({
                 </div>
 
                 {/* 快捷操作：出错重试 + 打开所在文件夹 + 移除任务 */}
-                <div className="flex items-center justify-end gap-1">
+                <div
+                  className="flex items-center justify-end gap-1"
+                  onDoubleClick={(e) => e.stopPropagation()}
+                >
                   {task.status === "error" && onRetryTask && (
                     <button
                       type="button"

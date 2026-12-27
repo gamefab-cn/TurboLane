@@ -379,6 +379,38 @@ pub fn open_task_folder(state: State<'_, Arc<AppState>>, task_id: String) -> Res
 }
 
 #[tauri::command]
+pub fn open_task_file(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<AppState>>,
+    task_id: String,
+) -> Result<(), String> {
+    let target_path = state.resolve_openable_task_path(&task_id)?;
+    #[cfg(target_os = "linux")]
+    {
+        if target_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("appimage"))
+            .unwrap_or(false)
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::metadata(&target_path) {
+                let mut perms = meta.permissions();
+                let mode = perms.mode();
+                if mode & 0o111 == 0 {
+                    perms.set_mode(mode | 0o755);
+                    let _ = std::fs::set_permissions(&target_path, perms);
+                }
+            }
+        }
+    }
+    use tauri_plugin_opener::OpenerExt;
+    app.opener()
+        .open_path(target_path.to_string_lossy().as_ref(), None::<&str>)
+        .map_err(|e| format!("打开文件失败: {e}"))
+}
+
+#[tauri::command]
 pub async fn refresh_task_link(
     state: State<'_, Arc<AppState>>,
     task_id: String,
@@ -491,7 +523,7 @@ pub async fn check_github_update(
         }
     }
 
-    // 兜底：若 GitHub API 触发匿名限流 (403)，通过网页 latest 重定向获取最新标签
+    // 兜底：若 GitHub API 触发匿名限流 (403)，通过网页 latest 重定向获取最新标签并解析 expanded_assets
     let latest_web = format!("https://github.com/{GITHUB_REPO}/releases/latest");
     let resp = client
         .get(&latest_web)
@@ -508,6 +540,19 @@ pub async fn check_github_update(
     let latest_version = tag_name.trim_start_matches(['v', 'V']).to_string();
     let has_update = is_newer_version(&current_version, &latest_version);
 
+    let expanded_url =
+        format!("https://github.com/{GITHUB_REPO}/releases/expanded_assets/{tag_name}");
+    let (asset_name, asset_download_url, asset_size) = match client.get(&expanded_url).send().await {
+        Ok(assets_resp) if assets_resp.status().is_success() => match assets_resp.text().await {
+            Ok(html) => {
+                let entries = extract_expanded_assets_from_html(&html, &tag_name);
+                pick_platform_release_asset_from_entries(&entries)
+            }
+            Err(_) => (None, None, None),
+        },
+        _ => (None, None, None),
+    };
+
     Ok(AppUpdateInfo {
         current_version,
         latest_version,
@@ -517,10 +562,39 @@ pub async fn check_github_update(
         release_notes: String::new(),
         published_at: None,
         release_url: format!("https://github.com/{GITHUB_REPO}/releases/tag/{tag_name}"),
-        asset_name: None,
-        asset_download_url: None,
-        asset_size: None,
+        asset_name,
+        asset_download_url,
+        asset_size,
     })
+}
+
+fn extract_expanded_assets_from_html(
+    html: &str,
+    tag_name: &str,
+) -> Vec<(String, String, Option<u64>)> {
+    let prefix = format!("/{GITHUB_REPO}/releases/download/{tag_name}/");
+    let mut entries = Vec::new();
+    let mut rest = html;
+
+    while let Some(pos) = rest.find(&prefix) {
+        let after = &rest[pos..];
+        let end = after
+            .find(['"', '\'', '<', '>', ' ', '\n', '\r'])
+            .unwrap_or(after.len());
+        let rel_path = &after[..end];
+        if let Some(raw_name) = rel_path.strip_prefix(&prefix) {
+            let name = raw_name.split(['?', '#']).next().unwrap_or("").trim();
+            if !name.is_empty() && !name.contains('/') {
+                let full_url = format!("https://github.com{rel_path}");
+                if !entries.iter().any(|(n, _, _)| n == name) {
+                    entries.push((name.to_string(), full_url, None));
+                }
+            }
+        }
+        rest = &after[end.max(1)..];
+    }
+
+    entries
 }
 
 fn pick_platform_release_asset(
@@ -529,16 +603,24 @@ fn pick_platform_release_asset(
     let Some(list) = assets else {
         return (None, None, None);
     };
+    let entries: Vec<(String, String, Option<u64>)> = list
+        .iter()
+        .filter_map(|item| {
+            let name = item.get("name").and_then(|v| v.as_str())?;
+            let url = item.get("browser_download_url").and_then(|v| v.as_str())?;
+            let size = item.get("size").and_then(|v| v.as_u64());
+            Some((name.to_string(), url.to_string(), size))
+        })
+        .collect();
+    pick_platform_release_asset_from_entries(&entries)
+}
+
+fn pick_platform_release_asset_from_entries(
+    entries: &[(String, String, Option<u64>)],
+) -> (Option<String>, Option<String>, Option<u64>) {
     let mut best: Option<(i32, String, String, Option<u64>)> = None;
 
-    for item in list {
-        let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let Some(url) = item.get("browser_download_url").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let size = item.get("size").and_then(|v| v.as_u64());
+    for (name, url, size) in entries {
         let low = name.to_ascii_lowercase();
 
         let score = if cfg!(target_os = "windows") {
@@ -577,7 +659,7 @@ fn pick_platform_release_asset(
         };
 
         if score > 0 && best.as_ref().map(|b| score > b.0).unwrap_or(true) {
-            best = Some((score, name.to_string(), url.to_string(), size));
+            best = Some((score, name.clone(), url.clone(), *size));
         }
     }
 
@@ -641,4 +723,31 @@ pub fn open_extension_directory(app: tauri::AppHandle) -> Result<String, String>
     let res_dir = app.path().resource_dir().ok();
     let dir = installer::open_extension_directory(res_dir.as_deref())?;
     Ok(dir.to_string_lossy().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_extract_expanded_assets_from_html() {
+        let html = r#"
+            <ul>
+              <li><a href="/gamefab-cn/TurboLane/releases/download/v0.2.4/TurboLane_0.2.4_x64-setup.exe">win</a></li>
+              <li><a href="/gamefab-cn/TurboLane/releases/download/v0.2.4/TurboLane_0.2.4_aarch64.dmg">mac</a></li>
+              <li><a href="/gamefab-cn/TurboLane/releases/download/v0.2.4/TurboLane_0.2.4_amd64.AppImage">linux</a></li>
+              <li><a href="/gamefab-cn/TurboLane/releases/download/v0.2.4/turbolane-browser-extension-mv3.zip">ext</a></li>
+            </ul>
+        "#;
+        let entries = extract_expanded_assets_from_html(html, "v0.2.4");
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[0].0, "TurboLane_0.2.4_x64-setup.exe");
+        assert_eq!(
+            entries[0].1,
+            "https://github.com/gamefab-cn/TurboLane/releases/download/v0.2.4/TurboLane_0.2.4_x64-setup.exe"
+        );
+        let (picked_name, picked_url, _) = pick_platform_release_asset_from_entries(&entries);
+        assert!(picked_name.is_some());
+        assert!(picked_url.is_some());
+    }
 }

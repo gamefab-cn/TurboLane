@@ -308,6 +308,10 @@ export const api = {
     return invoke<void>("open_task_folder", { taskId });
   },
 
+  openTaskFile(taskId: string): Promise<void> {
+    return invoke<void>("open_task_file", { taskId });
+  },
+
   refreshTaskLink(params: {
     taskId: string;
     newUrl: string;

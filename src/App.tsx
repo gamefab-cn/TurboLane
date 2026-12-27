@@ -388,9 +388,13 @@ export function App() {
   const [showSettings, setShowSettings] = useState(false);
   const [fileSelectTask, setFileSelectTask] = useState<DownloadTask | null>(null);
   const [refreshTask, setRefreshTask] = useState<DownloadTask | null>(null);
+  const [pendingInstallTaskId, setPendingInstallTaskId] = useState<string | null>(
+    null
+  );
   const [toast, setToast] = useState<string | null>(null);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const autoInstallHandledRef = useRef<Set<string>>(new Set());
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -398,6 +402,30 @@ export function App() {
       setToast((prev) => (prev === msg ? null : prev));
     }, 5500);
   }, []);
+
+  useEffect(() => {
+    if (!pendingInstallTaskId || !inTauri) return;
+    const target = tasks.find((t) => t.id === pendingInstallTaskId);
+    if (!target) return;
+    if (target.status === "completed") {
+      if (autoInstallHandledRef.current.has(target.id)) return;
+      autoInstallHandledRef.current.add(target.id);
+      setPendingInstallTaskId(null);
+      api
+        .openTaskFile(target.id)
+        .then(() => {
+          showToast(`新版安装包下载完成，正在启动安装程序: ${target.name}`);
+        })
+        .catch((e) => {
+          showToast(`自动启动安装程序失败，请双击任务手动安装: ${String(e)}`);
+        });
+    } else if (target.status === "error") {
+      setPendingInstallTaskId(null);
+      showToast(
+        `新版安装包下载失败: ${target.errorMessage || target.name}`
+      );
+    }
+  }, [tasks, pendingInstallTaskId, inTauri, showToast]);
 
   const refreshAll = useCallback(async () => {
     if (!inTauri) return;
@@ -843,8 +871,23 @@ export function App() {
                 showToast(`打开文件夹失败: ${String(e)}`);
               }
             }}
+            onOpenTaskFile={async (task) => {
+              if (task.status !== "completed") return;
+              if (!inTauri) {
+                showToast(`预览模式：打开文件 ${task.savePath}`);
+                return;
+              }
+              try {
+                await api.openTaskFile(task.id);
+              } catch (e) {
+                showToast(`打开文件失败: ${String(e)}`);
+              }
+            }}
             onRetryTask={handleRetryTask}
             onDeleteTask={async (task) => {
+              if (task.id === pendingInstallTaskId) {
+                setPendingInstallTaskId(null);
+              }
               if (!inTauri) {
                 setTasks((prev) => prev.filter((t) => t.id !== task.id));
                 return;
@@ -1059,16 +1102,25 @@ export function App() {
           settings={settings}
           onClose={() => setShowSettings(false)}
           onSave={handleUpdateSettings}
-          onDownloadUpdateAsset={async (url, filename) => {
+          onDownloadUpdateAsset={async (url, filename, autoInstall) => {
             if (!inTauri) {
-              showToast(`预览模式：将高速下载安装包 ${filename}`);
+              showToast(
+                `预览模式：将${autoInstall ? "下载并自动安装" : "高速下载"}安装包 ${filename}`
+              );
               return;
             }
             const task = await api.addHttpTask({ url, filename });
             setSelectedTaskId(task.id);
+            if (autoInstall) {
+              setPendingInstallTaskId(task.id);
+            }
             await refreshAll();
             setShowSettings(false);
-            showToast(`已开始高速下载新版安装包: ${task.name}`);
+            showToast(
+              autoInstall
+                ? `正在高速下载新版安装包，完成后将自动启动安装: ${task.name}`
+                : `已开始高速下载新版安装包: ${task.name}`
+            );
           }}
         />
       )}
