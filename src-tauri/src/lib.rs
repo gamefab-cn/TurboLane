@@ -239,6 +239,7 @@ pub fn run() {
             commands::tg_logout,
             commands::tg_list_dialogs,
             commands::tg_scan_chat_media,
+            commands::tg_fetch_media_preview,
             commands::tg_enqueue_scanned_items,
             commands::tg_export_scanned_media,
             commands::tg_forward_messages,

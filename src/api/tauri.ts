@@ -14,6 +14,7 @@ import type {
   TelegramForwardJob,
   TelegramForwardRequest,
   TelegramForwardResult,
+  TelegramMediaPreview,
   TelegramQrLoginState,
   TelegramScanFilter,
   TelegramScanResult,
@@ -202,6 +203,13 @@ export const api = {
 
   tgScanChatMedia(filter: TelegramScanFilter): Promise<TelegramScanResult> {
     return invoke<TelegramScanResult>("tg_scan_chat_media", { filter });
+  },
+
+  tgFetchMediaPreview(peerId: number, msgId: number): Promise<TelegramMediaPreview> {
+    return invoke<TelegramMediaPreview>("tg_fetch_media_preview", {
+      peerId,
+      msgId,
+    });
   },
 
   tgEnqueueScannedItems(params: {

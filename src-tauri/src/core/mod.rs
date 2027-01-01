@@ -404,6 +404,35 @@ pub struct TelegramScannedMedia {
     pub caption: String,
     pub grouped_id: Option<i64>,
     pub restricted: bool,
+    /// 列表即时内联缩略图（`data:image/jpeg;base64,...`，零额外网络请求）
+    #[serde(default)]
+    pub thumb_data_url: Option<String>,
+    #[serde(default)]
+    pub width: Option<i32>,
+    #[serde(default)]
+    pub height: Option<i32>,
+    #[serde(default)]
+    pub duration: Option<f64>,
+}
+
+/// Telegram 频道/对话扫描文件的实时预览负载
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelegramMediaPreview {
+    pub peer_id: i64,
+    pub msg_id: i32,
+    /// "image" | "video" | "audio" | "text" | "metadata"
+    pub preview_kind: String,
+    pub mime_type: String,
+    pub data_url: Option<String>,
+    pub text_content: Option<String>,
+    pub is_thumbnail: bool,
+    pub truncated: bool,
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+    pub duration: Option<f64>,
+    pub size: u64,
+    pub note: Option<String>,
 }
 
 /// 频道/对话媒体扫描分页响应

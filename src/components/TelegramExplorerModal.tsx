@@ -1,9 +1,13 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { save as saveDialog, open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   Bookmark,
   Check,
+  ChevronLeft,
+  ChevronRight,
+  Copy,
   Download,
+  Eye,
   FileArchive,
   FileDown,
   FileText,
@@ -19,6 +23,7 @@ import {
   Lock,
   Mic,
   Music,
+  Play,
   RefreshCw,
   Search,
   Send,
@@ -27,6 +32,8 @@ import {
   User,
   Users,
   X,
+  ZoomIn,
+  ZoomOut,
 } from "lucide-react";
 import { api, isTauriRuntime } from "../api/tauri";
 import type {
@@ -34,6 +41,7 @@ import type {
   TelegramDialogItem,
   TelegramForwardJob,
   TelegramForwardResult,
+  TelegramMediaPreview,
   TelegramScannedMedia,
   TelegramScanResult,
   TelegramStatus,
@@ -75,6 +83,20 @@ function formatUnixDate(ts: number): string {
   const hh = String(d.getHours()).padStart(2, "0");
   const mm = String(d.getMinutes()).padStart(2, "0");
   return `${y}-${m}-${day} ${hh}:${mm}`;
+}
+
+function formatMediaDuration(seconds?: number | null): string | null {
+  if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds <= 0) {
+    return null;
+  }
+  const total = Math.round(seconds);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) {
+    return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  }
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
 }
 
 function renderDialogIcon(kind: TelegramDialogItem["dialogKind"]) {
@@ -168,6 +190,106 @@ export const TelegramExplorerModal: React.FC<TelegramExplorerModalProps> = ({
   const [uploadTargetPeer, setUploadTargetPeer] = useState("me");
 
   const [error, setError] = useState<string | null>(null);
+
+  // 文件预览灯箱状态与前端缓存
+  const [previewItem, setPreviewItem] = useState<TelegramScannedMedia | null>(null);
+  const [previewData, setPreviewData] = useState<TelegramMediaPreview | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [previewZoomed, setPreviewZoomed] = useState(false);
+  const [previewCopied, setPreviewCopied] = useState(false);
+  const previewCacheRef = useRef<Map<string, TelegramMediaPreview>>(new Map());
+  const previewReqIdRef = useRef(0);
+
+  const previewIndex = useMemo(() => {
+    if (!previewItem) return -1;
+    return items.findIndex((i) => i.canonicalUrl === previewItem.canonicalUrl);
+  }, [items, previewItem]);
+
+  const closePreview = useCallback(() => {
+    previewReqIdRef.current += 1;
+    setPreviewItem(null);
+    setPreviewData(null);
+    setPreviewLoading(false);
+    setPreviewError(null);
+    setPreviewZoomed(false);
+    setPreviewCopied(false);
+  }, []);
+
+  const openPreview = useCallback(
+    async (item: TelegramScannedMedia) => {
+      const reqId = ++previewReqIdRef.current;
+      const cacheKey = `${item.peerId}:${item.msgId}`;
+      setPreviewItem(item);
+      setPreviewZoomed(false);
+      setPreviewCopied(false);
+      setPreviewError(null);
+
+      const cached = previewCacheRef.current.get(cacheKey);
+      if (cached) {
+        setPreviewData(cached);
+        setPreviewLoading(false);
+        return;
+      }
+
+      setPreviewData(null);
+      if (!inTauri) {
+        setPreviewLoading(false);
+        setPreviewError("浏览器预览模式无法拉取 Telegram 文件内容，请在桌面端使用");
+        return;
+      }
+
+      setPreviewLoading(true);
+      try {
+        const res = await api.tgFetchMediaPreview(item.peerId, item.msgId);
+        if (previewReqIdRef.current !== reqId) return;
+        if (previewCacheRef.current.size >= 40) {
+          const oldest = previewCacheRef.current.keys().next().value;
+          if (oldest) previewCacheRef.current.delete(oldest);
+        }
+        previewCacheRef.current.set(cacheKey, res);
+        setPreviewData(res);
+      } catch (e) {
+        if (previewReqIdRef.current !== reqId) return;
+        setPreviewError(String(e));
+      } finally {
+        if (previewReqIdRef.current === reqId) {
+          setPreviewLoading(false);
+        }
+      }
+    },
+    [inTauri]
+  );
+
+  const stepPreview = useCallback(
+    (delta: number) => {
+      if (previewIndex < 0 || items.length === 0) return;
+      const nextIdx = previewIndex + delta;
+      if (nextIdx >= 0 && nextIdx < items.length) {
+        openPreview(items[nextIdx]);
+      }
+    },
+    [items, previewIndex, openPreview]
+  );
+
+  useEffect(() => {
+    if (!previewItem) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        closePreview();
+      } else if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        stepPreview(-1);
+      } else if (e.key === "ArrowRight") {
+        e.preventDefault();
+        stepPreview(1);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [previewItem, closePreview, stepPreview]);
 
   const enabledRulesCount = useMemo(
     () => (settings.tgRouteRules || []).filter((r) => r.enabled).length,
@@ -1010,11 +1132,12 @@ export const TelegramExplorerModal: React.FC<TelegramExplorerModalProps> = ({
                   <>
                     {items.map((item) => {
                       const checked = checkedUrls.has(item.canonicalUrl);
+                      const durLabel = formatMediaDuration(item.duration);
                       return (
                         <div
                           key={item.canonicalUrl}
                           onClick={() => toggleItemCheck(item.canonicalUrl)}
-                          className={`px-3.5 py-2.5 flex items-center gap-3 text-[12.5px] transition-colors cursor-pointer ${
+                          className={`px-3.5 py-2 flex items-center gap-3 text-[12.5px] transition-colors cursor-pointer ${
                             checked ? "bg-[#18243a]" : "hover:bg-[#161e2e]"
                           }`}
                         >
@@ -1033,12 +1156,48 @@ export const TelegramExplorerModal: React.FC<TelegramExplorerModalProps> = ({
                             {checked && <Check className="w-3 h-3 stroke-[3]" />}
                           </button>
 
-                          <div className="w-7 h-7 rounded-lg bg-[#192234] border border-[#26334c] flex items-center justify-center shrink-0">
-                            {renderMediaIcon(item.mediaType)}
-                          </div>
+                          <button
+                            type="button"
+                            title="点击预览此文件"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openPreview(item);
+                            }}
+                            className="group/thumb relative w-11 h-11 rounded-lg bg-[#192234] border border-[#283652] hover:border-sky-400/70 overflow-hidden flex items-center justify-center shrink-0 cursor-pointer transition-colors"
+                          >
+                            {item.thumbDataUrl ? (
+                              <>
+                                <img
+                                  src={item.thumbDataUrl}
+                                  alt={item.filename}
+                                  loading="lazy"
+                                  className="w-full h-full object-cover"
+                                />
+                                {item.mediaType === "video" && (
+                                  <span className="absolute inset-0 flex items-center justify-center bg-black/25 group-hover/thumb:opacity-0 transition-opacity">
+                                    <span className="w-5 h-5 rounded-full bg-black/65 flex items-center justify-center">
+                                      <Play className="w-2.5 h-2.5 text-white fill-white ml-0.5" />
+                                    </span>
+                                  </span>
+                                )}
+                                <span className="absolute inset-0 bg-black/55 opacity-0 group-hover/thumb:opacity-100 transition-opacity flex items-center justify-center">
+                                  <Eye className="w-4 h-4 text-white" />
+                                </span>
+                              </>
+                            ) : (
+                              <>
+                                <span className="group-hover/thumb:opacity-0 transition-opacity">
+                                  {renderMediaIcon(item.mediaType)}
+                                </span>
+                                <span className="absolute inset-0 opacity-0 group-hover/thumb:opacity-100 transition-opacity flex items-center justify-center bg-sky-500/15">
+                                  <Eye className="w-4 h-4 text-sky-300" />
+                                </span>
+                              </>
+                            )}
+                          </button>
 
                           <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-2">
+                            <div className="flex items-center gap-1.5">
                               <span
                                 className="font-medium text-[#e6edf3] truncate"
                                 title={item.filename}
@@ -1048,6 +1207,16 @@ export const TelegramExplorerModal: React.FC<TelegramExplorerModalProps> = ({
                               <span className="text-[10px] uppercase px-1.5 py-0.5 rounded bg-[#1d273c] text-[#8fa6cc] shrink-0">
                                 {item.mediaType}
                               </span>
+                              {item.width && item.height ? (
+                                <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#172133] text-[#8ca0be] tabular-nums shrink-0">
+                                  {item.width}×{item.height}
+                                </span>
+                              ) : null}
+                              {durLabel && (
+                                <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-300 tabular-nums shrink-0">
+                                  {durLabel}
+                                </span>
+                              )}
                               <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/10 text-sky-300 shrink-0">
                                 DC{item.dcId}
                               </span>
@@ -1074,17 +1243,30 @@ export const TelegramExplorerModal: React.FC<TelegramExplorerModalProps> = ({
                             </div>
                           </div>
 
-                          <button
-                            type="button"
-                            title="立即多线程下载此文件"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleBatchDownload([item]);
-                            }}
-                            className="p-1.5 rounded-lg bg-[#19253b] hover:bg-sky-600 text-[#9fb2cf] hover:text-white border border-[#293a59] transition-colors cursor-pointer shrink-0"
-                          >
-                            <Download className="w-3.5 h-3.5" />
-                          </button>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              title="预览文件内容"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openPreview(item);
+                              }}
+                              className="p-1.5 rounded-lg bg-[#19253b] hover:bg-indigo-600 text-[#9fb2cf] hover:text-white border border-[#293a59] transition-colors cursor-pointer"
+                            >
+                              <Eye className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              title="立即多线程下载此文件"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleBatchDownload([item]);
+                              }}
+                              className="p-1.5 rounded-lg bg-[#19253b] hover:bg-sky-600 text-[#9fb2cf] hover:text-white border border-[#293a59] transition-colors cursor-pointer"
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
                         </div>
                       );
                     })}
@@ -1344,6 +1526,285 @@ export const TelegramExplorerModal: React.FC<TelegramExplorerModalProps> = ({
           </div>
         )}
       </div>
+
+      {/* 文件预览灯箱（支持原图/缩放、短视频/音频播放、文本代码查看、文档缩略图与左右翻页） */}
+      {previewItem && (
+        <div
+          className="fixed inset-0 z-[60] bg-black/80 backdrop-blur-sm flex items-center justify-center p-5"
+          onClick={(e) => {
+            e.stopPropagation();
+            closePreview();
+          }}
+        >
+          <div
+            className="w-full max-w-[920px] max-h-[88vh] flex flex-col rounded-2xl bg-[#111723] border border-[#2b3a57] shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* 预览顶栏 */}
+            <div className="px-4 py-3 border-b border-[#1f293d] bg-[#141c2b] flex items-center justify-between gap-3 shrink-0">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="w-7 h-7 rounded-lg bg-[#1a253a] border border-[#2b3b59] flex items-center justify-center shrink-0">
+                  {renderMediaIcon(previewItem.mediaType)}
+                </span>
+                <div className="min-w-0">
+                  <div
+                    className="text-[13.5px] font-semibold text-[#eef3fb] truncate"
+                    title={previewItem.filename}
+                  >
+                    {previewItem.filename}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[#8899b5] mt-0.5 tabular-nums">
+                    <span className="uppercase">{previewItem.mediaType}</span>
+                    <span>·</span>
+                    <span>{formatBytes(previewItem.size)}</span>
+                    {(previewData?.width ?? previewItem.width) &&
+                    (previewData?.height ?? previewItem.height) ? (
+                      <>
+                        <span>·</span>
+                        <span>
+                          {previewData?.width ?? previewItem.width}×
+                          {previewData?.height ?? previewItem.height}
+                        </span>
+                      </>
+                    ) : null}
+                    {formatMediaDuration(previewData?.duration ?? previewItem.duration) && (
+                      <>
+                        <span>·</span>
+                        <span>
+                          {formatMediaDuration(previewData?.duration ?? previewItem.duration)}
+                        </span>
+                      </>
+                    )}
+                    <span>·</span>
+                    <span>DC{previewItem.dcId}</span>
+                    <span>·</span>
+                    <span className="font-mono">#{previewItem.msgId}</span>
+                    <span>·</span>
+                    <span>{formatUnixDate(previewItem.date)}</span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-1.5 shrink-0">
+                {items.length > 1 && previewIndex >= 0 && (
+                  <div className="inline-flex items-center gap-1 mr-1">
+                    <button
+                      type="button"
+                      disabled={previewIndex <= 0}
+                      onClick={() => stepPreview(-1)}
+                      title="上一项 (←)"
+                      className="p-1.5 rounded-lg bg-[#192338] hover:bg-[#243350] disabled:opacity-35 text-[#cfe0fb] border border-[#2a3956] cursor-pointer"
+                    >
+                      <ChevronLeft className="w-4 h-4" />
+                    </button>
+                    <span className="text-[11.5px] text-[#8fa1be] tabular-nums px-1.5">
+                      {previewIndex + 1} / {items.length}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={previewIndex >= items.length - 1}
+                      onClick={() => stepPreview(1)}
+                      title="下一项 (→)"
+                      className="p-1.5 rounded-lg bg-[#192338] hover:bg-[#243350] disabled:opacity-35 text-[#cfe0fb] border border-[#2a3956] cursor-pointer"
+                    >
+                      <ChevronRight className="w-4 h-4" />
+                    </button>
+                  </div>
+                )}
+
+                {previewData?.previewKind === "image" && previewData.dataUrl && (
+                  <button
+                    type="button"
+                    onClick={() => setPreviewZoomed((v) => !v)}
+                    title={previewZoomed ? "适应窗口大小" : "查看原始尺寸"}
+                    className="p-1.5 rounded-lg bg-[#192338] hover:bg-[#243350] text-[#cfe0fb] border border-[#2a3956] cursor-pointer"
+                  >
+                    {previewZoomed ? (
+                      <ZoomOut className="w-4 h-4" />
+                    ) : (
+                      <ZoomIn className="w-4 h-4" />
+                    )}
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={closePreview}
+                  title="关闭预览 (Esc)"
+                  className="p-1.5 rounded-lg text-[#8fa1be] hover:text-white hover:bg-[#1e283b] cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            {/* 预览主舞台 */}
+            <div className="flex-1 min-h-[280px] bg-[#0a0f18] overflow-auto flex items-center justify-center p-4 relative">
+              {previewLoading ? (
+                <div className="relative flex flex-col items-center justify-center gap-3 w-full h-full min-h-[260px]">
+                  {previewItem.thumbDataUrl && (
+                    <img
+                      src={previewItem.thumbDataUrl}
+                      alt={previewItem.filename}
+                      className="max-h-[54vh] max-w-full object-contain rounded-lg opacity-60 blur-[1px] select-none"
+                    />
+                  )}
+                  <div className="absolute inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-[#121a2b]/90 border border-[#2b3c5c] text-[12.5px] text-[#dce7f9] shadow-lg">
+                    <Loader2 className="w-4 h-4 animate-spin text-sky-400" />
+                    <span>正在从 Telegram DC{previewItem.dcId} 加载预览...</span>
+                  </div>
+                </div>
+              ) : previewError ? (
+                <div className="flex flex-col items-center gap-3 text-center max-w-[460px] p-4">
+                  {previewItem.thumbDataUrl && (
+                    <img
+                      src={previewItem.thumbDataUrl}
+                      alt={previewItem.filename}
+                      className="max-h-[38vh] rounded-lg border border-[#263450] object-contain"
+                    />
+                  )}
+                  <div className="px-3 py-2 rounded-lg bg-rose-500/15 border border-rose-500/35 text-rose-300 text-[12px]">
+                    预览加载失败：{previewError}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => openPreview(previewItem)}
+                    className="px-3 py-1.5 rounded-lg bg-[#1a263d] hover:bg-[#243454] border border-[#2d4063] text-[12px] text-[#dce7f9] inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    重新加载预览
+                  </button>
+                </div>
+              ) : previewData?.previewKind === "image" && previewData.dataUrl ? (
+                <div className="relative flex items-center justify-center w-full h-full">
+                  <img
+                    src={previewData.dataUrl}
+                    alt={previewItem.filename}
+                    onClick={() => setPreviewZoomed((v) => !v)}
+                    className={`rounded-lg shadow-xl transition-all ${
+                      previewZoomed
+                        ? "max-w-none max-h-none cursor-zoom-out"
+                        : "max-h-[58vh] max-w-full object-contain cursor-zoom-in"
+                    }`}
+                  />
+                  {previewData.isThumbnail && (
+                    <span className="absolute top-2 left-2 px-2 py-0.5 rounded-md bg-black/70 border border-white/15 text-[11px] text-[#dce7f9]">
+                      高清缩略图预览
+                    </span>
+                  )}
+                </div>
+              ) : previewData?.previewKind === "video" && previewData.dataUrl ? (
+                <video
+                  key={`${previewItem.peerId}:${previewItem.msgId}`}
+                  src={previewData.dataUrl}
+                  controls
+                  autoPlay
+                  playsInline
+                  className="max-h-[58vh] max-w-full rounded-lg bg-black shadow-xl"
+                />
+              ) : previewData?.previewKind === "audio" && previewData.dataUrl ? (
+                <div className="w-full max-w-[520px] rounded-2xl bg-[#131b2b] border border-[#263552] p-6 flex flex-col items-center gap-4 shadow-xl">
+                  <div className="w-14 h-14 rounded-2xl bg-purple-500/15 border border-purple-500/30 flex items-center justify-center">
+                    {previewItem.mediaType === "voice" ? (
+                      <Mic className="w-7 h-7 text-amber-400" />
+                    ) : (
+                      <Music className="w-7 h-7 text-purple-400" />
+                    )}
+                  </div>
+                  <div className="text-center min-w-0 max-w-full">
+                    <div className="text-[13.5px] font-medium text-[#e6edf3] truncate">
+                      {previewItem.filename}
+                    </div>
+                    <div className="text-[11.5px] text-[#7f8fa9] mt-0.5">
+                      {previewData.mimeType} · {formatBytes(previewItem.size)}
+                    </div>
+                  </div>
+                  <audio
+                    key={`${previewItem.peerId}:${previewItem.msgId}`}
+                    src={previewData.dataUrl}
+                    controls
+                    autoPlay
+                    className="w-full"
+                  />
+                </div>
+              ) : previewData?.previewKind === "text" && previewData.textContent != null ? (
+                <div className="w-full h-full max-h-[58vh] flex flex-col rounded-xl bg-[#0e1420] border border-[#24324c] overflow-hidden">
+                  <div className="px-3 py-1.5 border-b border-[#1d2940] bg-[#131b2b] flex items-center justify-between text-[11px] text-[#8fa1be]">
+                    <span>
+                      {previewData.mimeType}
+                      {previewData.truncated ? " · 已截断前 128 KB" : ""}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigator.clipboard
+                          ?.writeText(previewData.textContent || "")
+                          .then(() => {
+                            setPreviewCopied(true);
+                            window.setTimeout(() => setPreviewCopied(false), 1800);
+                          })
+                          .catch(() => {});
+                      }}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#1b2740] hover:bg-[#253556] text-[#cfe0fb] cursor-pointer"
+                    >
+                      <Copy className="w-3 h-3" />
+                      {previewCopied ? "已复制" : "复制内容"}
+                    </button>
+                  </div>
+                  <pre className="flex-1 overflow-auto p-3.5 text-[12px] leading-relaxed font-mono text-[#d8e3f4] whitespace-pre-wrap break-words select-text">
+                    {previewData.textContent}
+                  </pre>
+                </div>
+              ) : (
+                <div className="w-full max-w-[460px] rounded-2xl bg-[#131b2b] border border-[#263552] p-6 flex flex-col items-center text-center gap-3">
+                  <div className="w-14 h-14 rounded-2xl bg-[#1a253b] border border-[#2c3d5e] flex items-center justify-center">
+                    {renderMediaIcon(previewItem.mediaType)}
+                  </div>
+                  <div className="text-[13.5px] font-medium text-[#e6edf3] break-all">
+                    {previewItem.filename}
+                  </div>
+                  <div className="text-[11.5px] text-[#8899b5] space-y-0.5">
+                    <div>
+                      MIME: {previewData?.mimeType || previewItem.mimeType || "未知"} · 大小:{" "}
+                      {formatBytes(previewItem.size)}
+                    </div>
+                    <div>
+                      节点: DC{previewItem.dcId} · 消息 ID: #{previewItem.msgId}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* 预览底栏：说明文字 + 提示 + 立即下载 */}
+            <div className="px-4 py-3 border-t border-[#1f293d] bg-[#141c2b] flex items-center justify-between gap-3 shrink-0">
+              <div className="min-w-0 flex-1 space-y-0.5">
+                {previewItem.caption && (
+                  <div
+                    className="text-[12px] text-[#d5e0f2] line-clamp-2"
+                    title={previewItem.caption}
+                  >
+                    {previewItem.caption}
+                  </div>
+                )}
+                {previewData?.note && (
+                  <div className="text-[11px] text-amber-300/90">{previewData.note}</div>
+                )}
+              </div>
+
+              <button
+                type="button"
+                disabled={enqueueing}
+                onClick={() => handleBatchDownload([previewItem])}
+                className="h-8 px-4 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-45 text-white text-[12.5px] font-medium inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                立即多线程下载
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

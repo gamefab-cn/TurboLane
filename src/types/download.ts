@@ -221,6 +221,26 @@ export interface TelegramScannedMedia {
   caption: string;
   groupedId: number | null;
   restricted: boolean;
+  thumbDataUrl?: string | null;
+  width?: number | null;
+  height?: number | null;
+  duration?: number | null;
+}
+
+export interface TelegramMediaPreview {
+  peerId: number;
+  msgId: number;
+  previewKind: "image" | "video" | "audio" | "text" | "metadata";
+  mimeType: string;
+  dataUrl: string | null;
+  textContent: string | null;
+  isThumbnail: boolean;
+  truncated: boolean;
+  width: number | null;
+  height: number | null;
+  duration: number | null;
+  size: number;
+  note: string | null;
 }
 
 export interface TelegramScanResult {

@@ -3,9 +3,9 @@ use crate::core::{
     is_newer_version, AppSettings, AppUpdateInfo, BrowserIntegrationStatus, DownloadTask,
     GlobalTelemetry, MediaProbeResult, MediaToolchainStatus, TelegramAuthStepResult,
     TelegramCreateForwardJobRequest, TelegramDialogItem, TelegramExportResult, TelegramForwardJob,
-    TelegramForwardRequest, TelegramForwardResult, TelegramQrLoginState, TelegramScanFilter,
-    TelegramScanResult, TelegramScannedMedia, TelegramStatus, TelegramUploadJob,
-    TelegramUploadRequest,
+    TelegramForwardRequest, TelegramForwardResult, TelegramMediaPreview, TelegramQrLoginState,
+    TelegramScanFilter, TelegramScanResult, TelegramScannedMedia, TelegramStatus,
+    TelegramUploadJob, TelegramUploadRequest,
 };
 use crate::state::AppState;
 use base64::Engine as _;
@@ -233,6 +233,15 @@ pub async fn tg_scan_chat_media(
     filter: TelegramScanFilter,
 ) -> Result<TelegramScanResult, String> {
     state.tg_scan_chat_media(filter).await
+}
+
+#[tauri::command]
+pub async fn tg_fetch_media_preview(
+    state: State<'_, Arc<AppState>>,
+    peer_id: i64,
+    msg_id: i32,
+) -> Result<TelegramMediaPreview, String> {
+    state.tg_fetch_media_preview(peer_id, msg_id).await
 }
 
 #[tauri::command]

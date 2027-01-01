@@ -1,7 +1,7 @@
 {
   "name": "turbolane",
   "private": true,
-  "version": "0.2.6",
+  "version": "0.2.7",
   "description": "TurboLane (极道) — 高性能多线程缓冲与磁力/BT 桌面下载器",
   "type": "module",
   "scripts": {

@@ -4,14 +4,14 @@ use crate::core::rate_limiter::RateLimiter;
 use crate::core::{
     compute_chunk_map, sanitize_filename, AppSettings, DownloadTask, SegmentState, TaskStatus,
     TelegramAuthStepResult, TelegramDialogItem, TelegramExportResult, TelegramForwardJob,
-    TelegramForwardRequest, TelegramForwardResult, TelegramForwardRouteRule, TelegramQrLoginState,
-    TelegramScanFilter, TelegramScanResult, TelegramScannedMedia, TelegramStatus,
-    TelegramUploadJob,
+    TelegramForwardRequest, TelegramForwardResult, TelegramForwardRouteRule, TelegramMediaPreview,
+    TelegramQrLoginState, TelegramScanFilter, TelegramScanResult, TelegramScannedMedia,
+    TelegramStatus, TelegramUploadJob,
 };
 use crate::db::Database;
 use base64::Engine as _;
 use grammers_client::client::{LoginToken, PasswordToken};
-use grammers_client::media::{Downloadable, Media, Uploaded};
+use grammers_client::media::{Downloadable, Media, PhotoSize, Uploaded};
 use grammers_client::message::{InputMessage, Message};
 use grammers_client::peer::Peer;
 use grammers_client::Client;
@@ -726,6 +726,7 @@ pub struct TgEngine {
     pending_password_token: AsyncMutex<Option<PasswordToken>>,
     download_semaphore: Arc<Semaphore>,
     upload_semaphore: Arc<Semaphore>,
+    preview_cache: Mutex<HashMap<(i64, i32), TelegramMediaPreview>>,
     buffer_pool: BufferPool,
     rate_limiter: RateLimiter,
     db: Database,
@@ -745,6 +746,7 @@ impl TgEngine {
             pending_password_token: AsyncMutex::new(None),
             download_semaphore: Arc::new(Semaphore::new(3)),
             upload_semaphore: Arc::new(Semaphore::new(2)),
+            preview_cache: Mutex::new(HashMap::new()),
             buffer_pool,
             rate_limiter,
             db,
@@ -1074,6 +1076,9 @@ impl TgEngine {
         }
         *self.pending_phone_token.lock().await = None;
         *self.pending_password_token.lock().await = None;
+        if let Ok(mut cache) = self.preview_cache.lock() {
+            cache.clear();
+        }
         self.session.clear();
         Ok(())
     }
@@ -1313,6 +1318,628 @@ impl TgEngine {
             next_offset_id: if has_more { last_msg_id } else { None },
             has_more,
         })
+    }
+
+    /// 按需拉取指定消息文件的预览内容（原图/高清缩略图、短视频、音频/语音或文本片段），内置内存缓存避免重复请求
+    pub async fn fetch_media_preview(
+        &self,
+        settings: &AppSettings,
+        peer_id: i64,
+        msg_id: i32,
+    ) -> Result<TelegramMediaPreview, String> {
+        if let Ok(cache) = self.preview_cache.lock() {
+            if let Some(hit) = cache.get(&(peer_id, msg_id)) {
+                return Ok(hit.clone());
+            }
+        }
+
+        let rt = self.ensure_runtime(settings).await?;
+        if !rt.client.is_authorized().await.unwrap_or(false) {
+            return Err("Telegram 尚未登录，请先扫码或手机号登录".to_string());
+        }
+
+        let peer_ref = self
+            .resolve_peer_ref(&rt.client, &TgPeerTarget::DialogId(peer_id))
+            .await?;
+        let msgs = rt
+            .client
+            .get_messages_by_id(peer_ref, &[msg_id])
+            .await
+            .map_err(|e| format!("拉取消息 #{msg_id} 失败: {e}"))?;
+        let msg = msgs
+            .into_iter()
+            .flatten()
+            .next()
+            .ok_or_else(|| format!("消息 #{msg_id} 不存在或无权访问"))?;
+        let media = msg
+            .media()
+            .ok_or_else(|| format!("消息 #{msg_id} 不包含可预览的媒体文件"))?;
+
+        let home_dc = self.session.home_dc_sync();
+        let dc_id = media.dc_id().unwrap_or(home_dc).max(1);
+        let size = media.size().unwrap_or(0) as u64;
+        let (width, height, duration) = extract_media_dimensions(&media);
+        let inline_thumb = extract_inline_thumbnail(&media);
+
+        const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+        const MAX_AV_BYTES: usize = 10 * 1024 * 1024;
+        const MAX_TEXT_BYTES: usize = 128 * 1024;
+        const MAX_THUMB_BYTES: usize = 1024 * 1024;
+
+        let preview = match &media {
+            Media::Photo(photo) => {
+                let mut fetched: Option<(Vec<u8>, bool)> = None;
+                if let Some(loc) = photo.to_raw_input_location() {
+                    if let Ok(bytes) = self
+                        .fetch_bytes_from_location(&rt, settings, dc_id, loc, MAX_IMAGE_BYTES)
+                        .await
+                    {
+                        if !bytes.is_empty() {
+                            fetched = Some((bytes, false));
+                        }
+                    }
+                }
+                if fetched.is_none() {
+                    if let Some(thumb) = pick_best_downloadable_thumb(&photo.thumbs()) {
+                        if let Some(loc) = thumb.to_raw_input_location() {
+                            if let Ok(bytes) = self
+                                .fetch_bytes_from_location(
+                                    &rt,
+                                    settings,
+                                    dc_id,
+                                    loc,
+                                    MAX_THUMB_BYTES,
+                                )
+                                .await
+                            {
+                                if !bytes.is_empty() {
+                                    fetched = Some((bytes, true));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                match fetched {
+                    Some((bytes, is_thumb)) => TelegramMediaPreview {
+                        peer_id,
+                        msg_id,
+                        preview_kind: "image".to_string(),
+                        mime_type: "image/jpeg".to_string(),
+                        data_url: Some(encode_data_url("image/jpeg", &bytes)),
+                        text_content: None,
+                        is_thumbnail: is_thumb,
+                        truncated: false,
+                        width,
+                        height,
+                        duration,
+                        size,
+                        note: None,
+                    },
+                    None => TelegramMediaPreview {
+                        peer_id,
+                        msg_id,
+                        preview_kind: if inline_thumb.is_some() {
+                            "image".to_string()
+                        } else {
+                            "metadata".to_string()
+                        },
+                        mime_type: "image/jpeg".to_string(),
+                        data_url: inline_thumb,
+                        text_content: None,
+                        is_thumbnail: true,
+                        truncated: false,
+                        width,
+                        height,
+                        duration,
+                        size,
+                        note: Some("拉取高清原图失败，当前展示低清缩略图".to_string()),
+                    },
+                }
+            }
+            Media::Sticker(st) => {
+                let raw_mime = st
+                    .document
+                    .mime_type()
+                    .unwrap_or("image/webp")
+                    .to_ascii_lowercase();
+                if raw_mime == "image/webp" || raw_mime == "image/png" {
+                    let data = match st.document.to_raw_input_location() {
+                        Some(loc) => self
+                            .fetch_bytes_from_location(&rt, settings, dc_id, loc, MAX_IMAGE_BYTES)
+                            .await
+                            .ok()
+                            .filter(|b| !b.is_empty()),
+                        None => None,
+                    };
+                    TelegramMediaPreview {
+                        peer_id,
+                        msg_id,
+                        preview_kind: if data.is_some() || inline_thumb.is_some() {
+                            "image".to_string()
+                        } else {
+                            "metadata".to_string()
+                        },
+                        mime_type: raw_mime.clone(),
+                        data_url: data
+                            .map(|b| encode_data_url(&raw_mime, &b))
+                            .or(inline_thumb),
+                        text_content: None,
+                        is_thumbnail: false,
+                        truncated: false,
+                        width,
+                        height,
+                        duration,
+                        size,
+                        note: None,
+                    }
+                } else if raw_mime == "video/webm" && size > 0 && (size as usize) <= MAX_AV_BYTES {
+                    let data = match st.document.to_raw_input_location() {
+                        Some(loc) => self
+                            .fetch_bytes_from_location(&rt, settings, dc_id, loc, MAX_AV_BYTES)
+                            .await
+                            .ok()
+                            .filter(|b| !b.is_empty()),
+                        None => None,
+                    };
+                    if let Some(bytes) = data {
+                        TelegramMediaPreview {
+                            peer_id,
+                            msg_id,
+                            preview_kind: "video".to_string(),
+                            mime_type: "video/webm".to_string(),
+                            data_url: Some(encode_data_url("video/webm", &bytes)),
+                            text_content: None,
+                            is_thumbnail: false,
+                            truncated: false,
+                            width,
+                            height,
+                            duration,
+                            size,
+                            note: None,
+                        }
+                    } else {
+                        TelegramMediaPreview {
+                            peer_id,
+                            msg_id,
+                            preview_kind: if inline_thumb.is_some() {
+                                "image".to_string()
+                            } else {
+                                "metadata".to_string()
+                            },
+                            mime_type: "image/jpeg".to_string(),
+                            data_url: inline_thumb,
+                            text_content: None,
+                            is_thumbnail: true,
+                            truncated: false,
+                            width,
+                            height,
+                            duration,
+                            size,
+                            note: Some("动态贴纸预览加载失败，可点击下载本地查看".to_string()),
+                        }
+                    }
+                } else {
+                    let thumb_bytes = match pick_best_downloadable_thumb(&st.document.thumbs())
+                        .and_then(|t| t.to_raw_input_location())
+                    {
+                        Some(loc) => self
+                            .fetch_bytes_from_location(&rt, settings, dc_id, loc, MAX_THUMB_BYTES)
+                            .await
+                            .ok()
+                            .filter(|b| !b.is_empty()),
+                        None => None,
+                    };
+                    let data_url = thumb_bytes
+                        .map(|b| encode_data_url("image/webp", &b))
+                        .or(inline_thumb);
+                    TelegramMediaPreview {
+                        peer_id,
+                        msg_id,
+                        preview_kind: if data_url.is_some() {
+                            "image".to_string()
+                        } else {
+                            "metadata".to_string()
+                        },
+                        mime_type: raw_mime,
+                        data_url,
+                        text_content: None,
+                        is_thumbnail: true,
+                        truncated: false,
+                        width,
+                        height,
+                        duration,
+                        size,
+                        note: Some("矢量/动态贴纸当前展示静态缩略图".to_string()),
+                    }
+                }
+            }
+            Media::Document(doc) => {
+                let filename = infer_media_filename(&media, msg_id);
+                let ext = Path::new(&filename)
+                    .extension()
+                    .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                    .unwrap_or_default();
+                let (kind, mime_opt) =
+                    classify_media_kind(&media).unwrap_or(("document", doc.mime_type().map(|s| s.to_string())));
+                let mime = guess_preview_mime(mime_opt.as_deref(), &ext);
+
+                // 辅助：拉取文档中最高清的可下载缩略图（封面帧 / PDF 首页 / 大图预览）
+                let fetch_doc_thumb = || async {
+                    if let Some(thumb) = pick_best_downloadable_thumb(&doc.thumbs()) {
+                        if let Some(loc) = thumb.to_raw_input_location() {
+                            if let Ok(bytes) = self
+                                .fetch_bytes_from_location(
+                                    &rt,
+                                    settings,
+                                    dc_id,
+                                    loc,
+                                    MAX_THUMB_BYTES,
+                                )
+                                .await
+                            {
+                                if !bytes.is_empty() {
+                                    return Some(encode_data_url("image/jpeg", &bytes));
+                                }
+                            }
+                        }
+                    }
+                    None
+                };
+
+                if is_previewable_image(&mime, &ext) {
+                    if size > 0 && (size as usize) <= MAX_IMAGE_BYTES {
+                        if let Some(loc) = doc.to_raw_input_location() {
+                            if let Ok(bytes) = self
+                                .fetch_bytes_from_location(
+                                    &rt,
+                                    settings,
+                                    dc_id,
+                                    loc,
+                                    MAX_IMAGE_BYTES,
+                                )
+                                .await
+                            {
+                                if !bytes.is_empty() {
+                                    let p = TelegramMediaPreview {
+                                        peer_id,
+                                        msg_id,
+                                        preview_kind: "image".to_string(),
+                                        mime_type: mime.clone(),
+                                        data_url: Some(encode_data_url(&mime, &bytes)),
+                                        text_content: None,
+                                        is_thumbnail: false,
+                                        truncated: false,
+                                        width,
+                                        height,
+                                        duration,
+                                        size,
+                                        note: None,
+                                    };
+                                    self.store_preview_cache(peer_id, msg_id, &p);
+                                    return Ok(p);
+                                }
+                            }
+                        }
+                    }
+                    let thumb_url = fetch_doc_thumb().await.or(inline_thumb);
+                    TelegramMediaPreview {
+                        peer_id,
+                        msg_id,
+                        preview_kind: if thumb_url.is_some() {
+                            "image".to_string()
+                        } else {
+                            "metadata".to_string()
+                        },
+                        mime_type: "image/jpeg".to_string(),
+                        data_url: thumb_url,
+                        text_content: None,
+                        is_thumbnail: true,
+                        truncated: false,
+                        width,
+                        height,
+                        duration,
+                        size,
+                        note: Some("原图体积超过 8 MB，当前显示高清缩略图，可点击下载获取无损原图".to_string()),
+                    }
+                } else if kind == "video" {
+                    if size > 0
+                        && (size as usize) <= MAX_AV_BYTES
+                        && is_previewable_video(&mime, &ext)
+                    {
+                        if let Some(loc) = doc.to_raw_input_location() {
+                            if let Ok(bytes) = self
+                                .fetch_bytes_from_location(&rt, settings, dc_id, loc, MAX_AV_BYTES)
+                                .await
+                            {
+                                if !bytes.is_empty() {
+                                    let p = TelegramMediaPreview {
+                                        peer_id,
+                                        msg_id,
+                                        preview_kind: "video".to_string(),
+                                        mime_type: mime.clone(),
+                                        data_url: Some(encode_data_url(&mime, &bytes)),
+                                        text_content: None,
+                                        is_thumbnail: false,
+                                        truncated: false,
+                                        width,
+                                        height,
+                                        duration,
+                                        size,
+                                        note: None,
+                                    };
+                                    self.store_preview_cache(peer_id, msg_id, &p);
+                                    return Ok(p);
+                                }
+                            }
+                        }
+                    }
+                    let thumb_url = fetch_doc_thumb().await.or(inline_thumb);
+                    TelegramMediaPreview {
+                        peer_id,
+                        msg_id,
+                        preview_kind: if thumb_url.is_some() {
+                            "image".to_string()
+                        } else {
+                            "metadata".to_string()
+                        },
+                        mime_type: if thumb_url.is_some() {
+                            "image/jpeg".to_string()
+                        } else {
+                            mime
+                        },
+                        data_url: thumb_url,
+                        text_content: None,
+                        is_thumbnail: true,
+                        truncated: false,
+                        width,
+                        height,
+                        duration,
+                        size,
+                        note: Some(
+                            "视频体积超过 10 MB 或容器格式需本地播放，当前展示高清封面帧，请点击下方按钮高速下载"
+                                .to_string(),
+                        ),
+                    }
+                } else if kind == "audio" || kind == "voice" {
+                    if size > 0
+                        && (size as usize) <= MAX_AV_BYTES
+                        && is_previewable_audio(&mime, &ext)
+                    {
+                        if let Some(loc) = doc.to_raw_input_location() {
+                            if let Ok(bytes) = self
+                                .fetch_bytes_from_location(&rt, settings, dc_id, loc, MAX_AV_BYTES)
+                                .await
+                            {
+                                if !bytes.is_empty() {
+                                    let p = TelegramMediaPreview {
+                                        peer_id,
+                                        msg_id,
+                                        preview_kind: "audio".to_string(),
+                                        mime_type: mime.clone(),
+                                        data_url: Some(encode_data_url(&mime, &bytes)),
+                                        text_content: None,
+                                        is_thumbnail: false,
+                                        truncated: false,
+                                        width,
+                                        height,
+                                        duration,
+                                        size,
+                                        note: None,
+                                    };
+                                    self.store_preview_cache(peer_id, msg_id, &p);
+                                    return Ok(p);
+                                }
+                            }
+                        }
+                    }
+                    let thumb_url = fetch_doc_thumb().await.or(inline_thumb);
+                    TelegramMediaPreview {
+                        peer_id,
+                        msg_id,
+                        preview_kind: if thumb_url.is_some() {
+                            "image".to_string()
+                        } else {
+                            "metadata".to_string()
+                        },
+                        mime_type: mime,
+                        data_url: thumb_url,
+                        text_content: None,
+                        is_thumbnail: true,
+                        truncated: false,
+                        width,
+                        height,
+                        duration,
+                        size,
+                        note: Some("音频体积超过 10 MB 或格式不支持内联播放，请下载后本地播放".to_string()),
+                    }
+                } else if is_previewable_text(&mime, &ext) {
+                    if let Some(loc) = doc.to_raw_input_location() {
+                        match self
+                            .fetch_bytes_from_location(&rt, settings, dc_id, loc, MAX_TEXT_BYTES)
+                            .await
+                        {
+                            Ok(bytes) if !bytes.is_empty() => {
+                                let truncated = size > bytes.len() as u64;
+                                let text = String::from_utf8_lossy(&bytes).to_string();
+                                let p = TelegramMediaPreview {
+                                    peer_id,
+                                    msg_id,
+                                    preview_kind: "text".to_string(),
+                                    mime_type: mime,
+                                    data_url: None,
+                                    text_content: Some(text),
+                                    is_thumbnail: false,
+                                    truncated,
+                                    width,
+                                    height,
+                                    duration,
+                                    size,
+                                    note: if truncated {
+                                        Some("仅展示前 128 KB 文本预览，下载后可查看完整文件".to_string())
+                                    } else {
+                                        None
+                                    },
+                                };
+                                self.store_preview_cache(peer_id, msg_id, &p);
+                                return Ok(p);
+                            }
+                            _ => {}
+                        }
+                    }
+                    TelegramMediaPreview {
+                        peer_id,
+                        msg_id,
+                        preview_kind: "metadata".to_string(),
+                        mime_type: mime,
+                        data_url: None,
+                        text_content: None,
+                        is_thumbnail: false,
+                        truncated: false,
+                        width,
+                        height,
+                        duration,
+                        size,
+                        note: Some("文本预览读取失败，请点击下载获取完整文件".to_string()),
+                    }
+                } else {
+                    let thumb_url = fetch_doc_thumb().await.or(inline_thumb);
+                    let has_thumb = thumb_url.is_some();
+                    TelegramMediaPreview {
+                        peer_id,
+                        msg_id,
+                        preview_kind: if has_thumb {
+                            "image".to_string()
+                        } else {
+                            "metadata".to_string()
+                        },
+                        mime_type: mime,
+                        data_url: thumb_url,
+                        text_content: None,
+                        is_thumbnail: has_thumb,
+                        truncated: false,
+                        width,
+                        height,
+                        duration,
+                        size,
+                        note: Some(if has_thumb {
+                            "当前展示 Telegram 生成的文档首页缩略图，下载后可查看完整内容".to_string()
+                        } else {
+                            "该文件类型暂不支持内联预览，可点击下方按钮高速下载到本地查看".to_string()
+                        }),
+                    }
+                }
+            }
+            _ => TelegramMediaPreview {
+                peer_id,
+                msg_id,
+                preview_kind: "metadata".to_string(),
+                mime_type: "application/octet-stream".to_string(),
+                data_url: inline_thumb,
+                text_content: None,
+                is_thumbnail: true,
+                truncated: false,
+                width,
+                height,
+                duration,
+                size,
+                note: Some("该消息类型暂不支持内联预览".to_string()),
+            },
+        };
+
+        self.store_preview_cache(peer_id, msg_id, &preview);
+        Ok(preview)
+    }
+
+    fn store_preview_cache(&self, peer_id: i64, msg_id: i32, preview: &TelegramMediaPreview) {
+        if let Ok(mut cache) = self.preview_cache.lock() {
+            if cache.len() >= 48 {
+                cache.clear();
+            }
+            cache.insert((peer_id, msg_id), preview.clone());
+        }
+    }
+
+    /// 通过 `upload.getFile` 按需拉取内存字节（上限 `max_bytes`，自动处理 DC 迁移与限流）
+    async fn fetch_bytes_from_location(
+        &self,
+        rt: &Arc<TgRuntime>,
+        settings: &AppSettings,
+        initial_dc: i32,
+        location: tl::enums::InputFileLocation,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, String> {
+        let mut current_dc = initial_dc.max(1);
+        rt.ensure_dc_authorized(current_dc, &self.session).await?;
+        let takeout_id = if settings.tg_use_takeout {
+            rt.get_or_init_takeout().await
+        } else {
+            None
+        };
+
+        // Telegram 要求 limit 为 4096 整数倍且能整除 1MB；小缩略图/文本使用 128KB，常规媒体使用 512KB
+        let chunk_limit: usize = if max_bytes <= 128 * 1024 {
+            128 * 1024
+        } else {
+            TG_CHUNK_SIZE as usize
+        };
+
+        let mut buf: Vec<u8> = Vec::with_capacity(max_bytes.min(256 * 1024));
+        let mut offset: usize = 0;
+        let handle = rt.next_worker_handle();
+
+        while buf.len() < max_bytes {
+            let get_file_req = tl::functions::upload::GetFile {
+                precise: true,
+                cdn_supported: false,
+                location: location.clone(),
+                offset: offset as i64,
+                limit: chunk_limit as i32,
+            };
+
+            let resp = if let Some(tid) = takeout_id {
+                let wrapped = tl::functions::InvokeWithTakeout {
+                    takeout_id: tid,
+                    query: get_file_req,
+                };
+                handle.invoke_in_dc(current_dc, &wrapped).await
+            } else {
+                handle.invoke_in_dc(current_dc, &get_file_req).await
+            };
+
+            match resp {
+                Ok(tl::enums::upload::File::File(f)) => {
+                    if f.bytes.is_empty() {
+                        break;
+                    }
+                    let got = f.bytes.len();
+                    let remain = max_bytes.saturating_sub(buf.len());
+                    buf.extend_from_slice(&f.bytes[..got.min(remain)]);
+                    offset += got;
+                    if got < chunk_limit {
+                        break;
+                    }
+                }
+                Ok(tl::enums::upload::File::CdnRedirect(_)) => {
+                    return Err("暂不支持 CDN 重定向预览".to_string());
+                }
+                Err(InvocationError::Rpc(err)) if err.code == FILE_MIGRATE_ERROR => {
+                    if let Some(new_dc) = err.value {
+                        current_dc = new_dc as i32;
+                        rt.ensure_dc_authorized(current_dc, &self.session).await?;
+                        continue;
+                    }
+                    return Err(format!("预览文件 DC 迁移失败: {err}"));
+                }
+                Err(InvocationError::Rpc(err)) if err.name == "FLOOD_WAIT" => {
+                    let wait = err.value.unwrap_or(2).min(10) as u64;
+                    tokio::time::sleep(Duration::from_secs(wait)).await;
+                }
+                Err(e) => return Err(format!("拉取预览分块失败: {e}")),
+            }
+        }
+
+        Ok(buf)
     }
 
     /// 跨频道 / 收藏夹转发（支持 direct 原样转发、clone 隐藏来源、reupload 受限频道下载重传、auto 自动降级）
@@ -1573,6 +2200,10 @@ impl TgEngine {
                                 caption: msg.text().to_string(),
                                 grouped_id: msg.grouped_id(),
                                 restricted: false,
+                                thumb_data_url: None,
+                                width: None,
+                                height: None,
+                                duration: None,
                             });
 
                             match evaluate_route_rules(
@@ -3587,6 +4218,9 @@ fn extract_scanned_media(
         format!("tg://peer/{bot_api_id}/{}", msg.id())
     };
 
+    let (width, height, duration) = extract_media_dimensions(&media);
+    let thumb_data_url = extract_inline_thumbnail(&media);
+
     Some(TelegramScannedMedia {
         canonical_url,
         peer_id: bot_api_id,
@@ -3601,7 +4235,255 @@ fn extract_scanned_media(
         caption: msg.text().to_string(),
         grouped_id: msg.grouped_id(),
         restricted: peer_restricted || msg_noforwards,
+        thumb_data_url,
+        width,
+        height,
+        duration,
     })
+}
+
+fn encode_data_url(mime: &str, bytes: &[u8]) -> String {
+    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+    format!("data:{mime};base64,{b64}")
+}
+
+/// 从消息自带的内联缩略图（`Cached` / `Stripped` / `Path`）解码 Data URL，不产生额外网络请求
+fn extract_inline_thumbnail(media: &Media) -> Option<String> {
+    let thumbs = match media {
+        Media::Photo(p) => p.thumbs(),
+        Media::Document(d) => d.thumbs(),
+        Media::Sticker(st) => st.document.thumbs(),
+        _ => return None,
+    };
+    extract_inline_thumbnail_from_sizes(&thumbs)
+}
+
+fn extract_inline_thumbnail_from_sizes(thumbs: &[PhotoSize]) -> Option<String> {
+    // 1. 优先使用未裁切的内联 JPEG（Cached）
+    for t in thumbs {
+        if let PhotoSize::Cached(c) = t {
+            if !c.bytes.is_empty() {
+                return Some(encode_data_url("image/jpeg", &c.bytes));
+            }
+        }
+    }
+    // 2. 其次使用 Telegram 40px 极简内联 JPEG（Stripped），grammers 已内置 JPEG 头还原
+    for t in thumbs {
+        if matches!(t, PhotoSize::Stripped(_)) {
+            if let Some(bytes) = t.to_data() {
+                if !bytes.is_empty() {
+                    return Some(encode_data_url("image/jpeg", &bytes));
+                }
+            }
+        }
+    }
+    // 3. 动态贴纸矢量轮廓兜底（Path -> SVG）
+    for t in thumbs {
+        if matches!(t, PhotoSize::Path(_)) {
+            if let Some(bytes) = t.to_data() {
+                if !bytes.is_empty() {
+                    return Some(encode_data_url("image/svg+xml", &bytes));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 从 `PhotoSize` 列表中挑选清晰度最高的可下载缩略图（跳过无远端地址的内联/空条目）
+fn pick_best_downloadable_thumb(thumbs: &[PhotoSize]) -> Option<PhotoSize> {
+    thumbs
+        .iter()
+        .filter(|t| t.to_raw_input_location().is_some())
+        .max_by_key(|t| match t {
+            PhotoSize::Size(s) => (s.width.max(0) as u64) * (s.height.max(0) as u64) + (s.size.max(0) as u64),
+            PhotoSize::Progressive(p) => {
+                (p.width.max(0) as u64) * (p.height.max(0) as u64)
+                    + (*p.sizes.iter().max().unwrap_or(&0).max(&0) as u64)
+            }
+            _ => t.size() as u64,
+        })
+        .cloned()
+}
+
+fn extract_media_dimensions(media: &Media) -> (Option<i32>, Option<i32>, Option<f64>) {
+    match media {
+        Media::Photo(p) => {
+            let best = p
+                .thumbs()
+                .into_iter()
+                .filter_map(|t| match t {
+                    PhotoSize::Size(s) => Some((s.width, s.height)),
+                    PhotoSize::Progressive(p) => Some((p.width, p.height)),
+                    PhotoSize::Cached(c) => Some((c.width, c.height)),
+                    _ => None,
+                })
+                .max_by_key(|(w, h)| (*w as i64) * (*h as i64));
+            match best {
+                Some((w, h)) if w > 0 && h > 0 => (Some(w), Some(h), None),
+                _ => (None, None, None),
+            }
+        }
+        Media::Document(d) => {
+            let (w, h) = match d.resolution() {
+                Some((w, h)) if w > 0 && h > 0 => (Some(w), Some(h)),
+                _ => (None, None),
+            };
+            (w, h, d.duration().filter(|v| v.is_finite() && *v > 0.0))
+        }
+        Media::Sticker(st) => {
+            let (w, h) = match st.document.resolution() {
+                Some((w, h)) if w > 0 && h > 0 => (Some(w), Some(h)),
+                _ => (None, None),
+            };
+            (w, h, st.document.duration().filter(|v| v.is_finite() && *v > 0.0))
+        }
+        _ => (None, None, None),
+    }
+}
+
+fn guess_preview_mime(mime: Option<&str>, ext: &str) -> String {
+    if let Some(m) = mime.map(str::trim).filter(|s| !s.is_empty() && *s != "application/octet-stream") {
+        return m.to_ascii_lowercase();
+    }
+    match ext.trim_start_matches('.').to_ascii_lowercase().as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        "avif" => "image/avif",
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        "m4a" | "aac" => "audio/mp4",
+        "ogg" | "oga" | "opus" => "audio/ogg",
+        "wav" => "audio/wav",
+        "flac" => "audio/flac",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "js" | "mjs" | "cjs" => "text/javascript",
+        "md" => "text/markdown",
+        "csv" => "text/csv",
+        "txt" | "log" | "ini" | "conf" | "cfg" | "toml" | "yaml" | "yml" | "sh" | "py" | "rs"
+        | "ts" | "tsx" | "jsx" | "go" | "java" | "c" | "cpp" | "h" | "hpp" | "sql" | "env" => {
+            "text/plain"
+        }
+        "pdf" => "application/pdf",
+        _ => "application/octet-stream",
+    }
+    .to_string()
+}
+
+fn is_previewable_image(mime: &str, ext: &str) -> bool {
+    let m = mime.to_ascii_lowercase();
+    if matches!(
+        m.as_str(),
+        "image/jpeg" | "image/jpg" | "image/png" | "image/webp" | "image/gif" | "image/bmp" | "image/svg+xml" | "image/avif"
+    ) {
+        return true;
+    }
+    matches!(
+        ext.trim_start_matches('.').to_ascii_lowercase().as_str(),
+        "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp" | "svg" | "avif"
+    )
+}
+
+fn is_previewable_video(mime: &str, ext: &str) -> bool {
+    let m = mime.to_ascii_lowercase();
+    if matches!(m.as_str(), "video/mp4" | "video/webm" | "video/quicktime") {
+        return true;
+    }
+    matches!(
+        ext.trim_start_matches('.').to_ascii_lowercase().as_str(),
+        "mp4" | "m4v" | "webm" | "mov"
+    )
+}
+
+fn is_previewable_audio(mime: &str, ext: &str) -> bool {
+    let m = mime.to_ascii_lowercase();
+    if matches!(
+        m.as_str(),
+        "audio/mpeg" | "audio/mp3" | "audio/mp4" | "audio/x-m4a" | "audio/aac" | "audio/ogg" | "audio/opus" | "audio/wav" | "audio/x-wav" | "audio/webm" | "audio/flac"
+    ) {
+        return true;
+    }
+    matches!(
+        ext.trim_start_matches('.').to_ascii_lowercase().as_str(),
+        "mp3" | "m4a" | "aac" | "ogg" | "oga" | "opus" | "wav" | "flac"
+    )
+}
+
+fn is_previewable_text(mime: &str, ext: &str) -> bool {
+    let m = mime.to_ascii_lowercase();
+    if m.starts_with("text/")
+        || matches!(
+            m.as_str(),
+            "application/json"
+                | "application/xml"
+                | "application/javascript"
+                | "application/x-javascript"
+                | "application/x-yaml"
+                | "application/toml"
+                | "application/x-sh"
+        )
+    {
+        return true;
+    }
+    matches!(
+        ext.trim_start_matches('.').to_ascii_lowercase().as_str(),
+        "txt"
+            | "md"
+            | "markdown"
+            | "json"
+            | "jsonl"
+            | "log"
+            | "csv"
+            | "tsv"
+            | "xml"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "ini"
+            | "conf"
+            | "cfg"
+            | "env"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "bat"
+            | "ps1"
+            | "py"
+            | "js"
+            | "mjs"
+            | "cjs"
+            | "ts"
+            | "tsx"
+            | "jsx"
+            | "rs"
+            | "go"
+            | "java"
+            | "kt"
+            | "swift"
+            | "c"
+            | "cpp"
+            | "cc"
+            | "h"
+            | "hpp"
+            | "cs"
+            | "php"
+            | "rb"
+            | "css"
+            | "scss"
+            | "html"
+            | "htm"
+            | "sql"
+            | "dockerfile"
+    )
 }
 
 /// 纯函数：按类型、扩展名、文件名/正文关键词、体积区间与时间区间过滤扫描媒体
@@ -3863,6 +4745,10 @@ mod tests {
             caption: "Official release sample".into(),
             grouped_id: None,
             restricted: true,
+            thumb_data_url: None,
+            width: Some(3840),
+            height: Some(2160),
+            duration: Some(125.0),
         };
 
         let mut f = TelegramScanFilter::default();
@@ -3898,6 +4784,10 @@ mod tests {
             caption: "backup".into(),
             grouped_id: None,
             restricted: false,
+            thumb_data_url: None,
+            width: None,
+            height: None,
+            duration: None,
         }];
 
         let p_links = dir.path().join("links.txt");
@@ -4002,6 +4892,10 @@ mod tests {
             caption: "Sponsored promo".into(),
             grouped_id: None,
             restricted: false,
+            thumb_data_url: None,
+            width: None,
+            height: None,
+            duration: None,
         };
 
         let rules = vec![
@@ -4081,5 +4975,65 @@ mod tests {
             resolve_tg_api_credentials(&settings).unwrap(),
             (998877, "custom_hash_value".to_string())
         );
+    }
+
+    #[test]
+    fn test_tg_preview_classification_and_inline_thumbs() {
+        assert!(is_previewable_image("image/jpeg", "jpg"));
+        assert!(is_previewable_image("application/octet-stream", "webp"));
+        assert!(!is_previewable_image("application/zip", "zip"));
+
+        assert!(is_previewable_video("video/mp4", "mp4"));
+        assert!(!is_previewable_video("video/x-matroska", "mkv"));
+
+        assert!(is_previewable_audio("audio/ogg", "ogg"));
+        assert!(is_previewable_audio("application/octet-stream", "mp3"));
+
+        assert!(is_previewable_text("application/json", "json"));
+        assert!(is_previewable_text("application/octet-stream", "rs"));
+        assert!(!is_previewable_text("application/zip", "zip"));
+
+        assert_eq!(guess_preview_mime(None, "jpg"), "image/jpeg");
+        assert_eq!(guess_preview_mime(Some("application/octet-stream"), "png"), "image/png");
+        assert_eq!(guess_preview_mime(Some("image/webp"), "bin"), "image/webp");
+
+        // 构造含 Stripped 缩略图的 Telegram Photo，验证零网络内联 JPEG 解码
+        let raw_photo = tl::enums::Photo::Photo(tl::types::Photo {
+            has_stickers: false,
+            id: 1001,
+            access_hash: 2002,
+            file_reference: vec![1, 2, 3],
+            date: 1_700_000_000,
+            sizes: vec![
+                tl::enums::PhotoSize::PhotoStrippedSize(tl::types::PhotoStrippedSize {
+                    r#type: "i".into(),
+                    bytes: vec![0x01, 40, 30, 0x11, 0x22, 0x33],
+                }),
+                tl::enums::PhotoSize::Size(tl::types::PhotoSize {
+                    r#type: "m".into(),
+                    w: 320,
+                    h: 240,
+                    size: 12000,
+                }),
+                tl::enums::PhotoSize::Size(tl::types::PhotoSize {
+                    r#type: "x".into(),
+                    w: 800,
+                    h: 600,
+                    size: 48000,
+                }),
+            ],
+            video_sizes: None,
+            dc_id: 4,
+        });
+        let media = Media::Photo(grammers_client::media::Photo::from_raw(raw_photo));
+        let inline = extract_inline_thumbnail(&media).unwrap();
+        assert!(inline.starts_with("data:image/jpeg;base64,"));
+        let (w, h, dur) = extract_media_dimensions(&media);
+        assert_eq!((w, h, dur), (Some(800), Some(600), None));
+
+        if let Media::Photo(p) = &media {
+            let best = pick_best_downloadable_thumb(&p.thumbs()).unwrap();
+            assert_eq!(best.photo_type(), "x");
+        }
     }
 }

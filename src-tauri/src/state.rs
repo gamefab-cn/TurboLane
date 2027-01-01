@@ -15,8 +15,8 @@ use crate::core::{
     DownloadTask, GlobalTelemetry, MediaProbeResult, MediaToolchainStatus, TaskKind, TaskStatus,
     TelegramAuthStepResult, TelegramCreateForwardJobRequest, TelegramDialogItem,
     TelegramExportResult, TelegramForwardJob, TelegramForwardRequest, TelegramForwardResult,
-    TelegramQrLoginState, TelegramScanFilter, TelegramScanResult, TelegramScannedMedia,
-    TelegramStatus, TelegramUploadJob, TelegramUploadRequest,
+    TelegramMediaPreview, TelegramQrLoginState, TelegramScanFilter, TelegramScanResult,
+    TelegramScannedMedia, TelegramStatus, TelegramUploadJob, TelegramUploadRequest,
 };
 use crate::db::Database;
 use base64::Engine as _;
@@ -964,6 +964,17 @@ impl AppState {
     ) -> Result<TelegramScanResult, String> {
         let settings = self.get_settings();
         self.tg_engine.scan_chat_media(&settings, &filter).await
+    }
+
+    pub async fn tg_fetch_media_preview(
+        &self,
+        peer_id: i64,
+        msg_id: i32,
+    ) -> Result<TelegramMediaPreview, String> {
+        let settings = self.get_settings();
+        self.tg_engine
+            .fetch_media_preview(&settings, peer_id, msg_id)
+            .await
     }
 
     /// 将已扫描的 Telegram 媒体项直接批量入队（应用文件名模板 + 免重复拉取消息元数据 + 并发信号量平滑排队）

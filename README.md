@@ -2,7 +2,7 @@
 
 > 高性能跨平台桌面下载器（Rust + Tauri v2 + React）：HTTP/HTTPS 多线程动态工作窃取 + 分级内存缓冲异步随机写 + BT/磁力（含 PT 私有种子保护）+ 内置 `yt-dlp`/`FFmpeg` 在线音视频下载 + 纯 Rust Telegram MTProto 多 DC 高速下载与管理 + 内置 Manifest V3 浏览器扩展。
 
-最新版本：**`v0.2.6`** · [下载发布安装包（GitHub Releases）](https://github.com/gamefab-cn/TurboLane/releases)
+最新版本：**`v0.2.7`** · [下载发布安装包（GitHub Releases）](https://github.com/gamefab-cn/TurboLane/releases)
 
 ## 核心特性
 
@@ -34,7 +34,7 @@
 5. **Telegram 原生 MTProto 多 DC 下载与资源管理（`grammers-client`）**
    - 纯 Rust 实现，内置默认 API 凭证（也支持在设置中自定义 `api_id` / `api_hash`），支持扫码登录、手机号验证码与 2FA 密码认证，以及 SOCKS5/HTTP 代理与 Takeout 会话。
    - 支持公开/私有频道、群组、话题消息链接及相册批量解析，多 DC 连接池并发分片高速下载与断点续传。
-   - 内置 **Telegram 资源浏览器**：浏览对话列表、按媒体类型/文件大小/时间范围多维过滤扫描、导出媒体清单（JSON / CSV / Markdown）。
+   - 内置 **Telegram 资源浏览器**：浏览对话列表、按媒体类型/文件大小/时间范围多维过滤扫描、列表即时内联缩略图与弹窗高清预览（支持原图缩放、短视频/音频播放、文本代码查看、文档首页缩略图与键盘翻页），以及导出媒体清单（JSON / CSV / Markdown）。
    - 支持跨频道断点续传转发、本地大文件并发分片上传、自定义文件名模板与按规则自动路由保存目录。
 
 6. **内置 Manifest V3 浏览器扩展与一键安装**
@@ -44,7 +44,7 @@
    - 客户端内一键注册 Chrome / Edge / Brave / Firefox Native Messaging Host、打开离线扩展目录引导加载，并注册系统 `magnet:` / `.torrent` 协议关联（Windows 写入 `HKCU`，无需管理员权限）。
 
 7. **桌面端体验与版本更新**
-   - 窗口左上角标题栏与系统托盘实时显示当前版本号（如 `TurboLane 极道 v0.2.6`），支持最小化常驻托盘与单实例唤醒。
+   - 窗口左上角标题栏与系统托盘实时显示当前版本号（如 `TurboLane 极道 v0.2.7`），支持最小化常驻托盘与单实例唤醒。
    - 支持双击已完成任务直接打开本地文件，或一键定位文件所在文件夹。
    - 内置跨平台开机自启动开关（Windows 注册表 `HKCU\...\Run` / macOS LaunchAgent / Linux `~/.config/autostart`）。
    - 设置中内置 GitHub 版本更新检查、更新说明预览，以及一键调用 TurboLane 高速下载最新版安装包并自动启动安装。
@@ -100,5 +100,5 @@ npm run tauri dev
 | **浏览器扩展** | Chrome / Edge / Brave / Firefox (MV3) | `turbolane-browser-extension-mv3.zip` |
 
 触发方式：
-- **推送版本标签自动发版**：`git tag -a v0.2.6 -m "发布 TurboLane v0.2.6" && git push origin v0.2.6`
+- **推送版本标签自动发版**：`git tag -a v0.2.7 -m "发布 TurboLane v0.2.7" && git push origin v0.2.7`
 - **手动触发构建**：在 GitHub 仓库 `Actions` → `Build & Package TurboLane (Win / Mac / Linux)` → 点击 `Run workflow`。
