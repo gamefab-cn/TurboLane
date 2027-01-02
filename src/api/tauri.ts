@@ -7,6 +7,7 @@ import type {
   GlobalTelemetry,
   MediaProbeResult,
   MediaToolchainStatus,
+  ProxyTestResult,
   TelegramAuthStepResult,
   TelegramCreateForwardJobRequest,
   TelegramDialogItem,
@@ -338,6 +339,14 @@ export const api = {
 
   updateSettings(settings: AppSettings): Promise<AppSettings> {
     return invoke<AppSettings>("update_settings", { settings });
+  },
+
+  detectSystemProxy(): Promise<string | null> {
+    return invoke<string | null>("detect_system_proxy");
+  },
+
+  testProxyConnection(settings: AppSettings): Promise<ProxyTestResult> {
+    return invoke<ProxyTestResult>("test_proxy_connection", { settings });
   },
 
   checkGithubUpdate(): Promise<AppUpdateInfo> {

@@ -706,6 +706,7 @@ pub struct MediaNetworkOptions {
     pub custom_ytdlp: String,
     pub custom_ffmpeg: String,
     pub proxy_url: String,
+    pub force_direct_proxy: bool,
     pub direct_cn_sites: bool,
     pub cookies_browser: String,
 }
@@ -933,9 +934,13 @@ impl MediaEngine {
             .timeout(std::time::Duration::from_secs(300));
         let clean_proxy = proxy_url.trim();
         if !clean_proxy.is_empty() {
+            let masked = crate::core::proxy::mask_proxy_url(clean_proxy);
             let proxy = reqwest::Proxy::all(clean_proxy)
-                .map_err(|e| format!("在线视频代理地址格式无效 ({clean_proxy}): {e}"))?;
+                .map_err(|e| format!("代理地址格式无效 ({masked}): {e}"))?
+                .no_proxy(reqwest::NoProxy::from_string("localhost,127.0.0.1,::1"));
             builder = builder.proxy(proxy);
+        } else {
+            builder = builder.no_proxy();
         }
         builder
             .build()
@@ -1869,8 +1874,11 @@ impl MediaEngine {
             }
         }
 
-        // 按站点智能代理分流：国内站点开启直连时显式清空代理避免 B站 412 风控
-        if force_direct || (net_opts.direct_cn_sites && is_cn_direct_site(site)) {
+        // 按站点智能代理分流：国内站点开启直连或全局直连模式时显式清空代理避免 B站 412 风控
+        if force_direct
+            || net_opts.force_direct_proxy
+            || (net_opts.direct_cn_sites && is_cn_direct_site(site))
+        {
             cmd.arg("--proxy").arg("");
         } else if !net_opts.proxy_url.trim().is_empty() {
             cmd.arg("--proxy").arg(net_opts.proxy_url.trim());
@@ -1909,12 +1917,14 @@ impl MediaEngine {
         if !follow_redirects {
             builder = builder.redirect(reqwest::redirect::Policy::none());
         }
-        if net_opts.direct_cn_sites {
+        if net_opts.direct_cn_sites || net_opts.force_direct_proxy {
             builder = builder.no_proxy();
         } else if !net_opts.proxy_url.trim().is_empty() {
             if let Ok(proxy) = reqwest::Proxy::all(net_opts.proxy_url.trim()) {
                 builder = builder.proxy(proxy);
             }
+        } else {
+            builder = builder.no_proxy();
         }
         builder
             .build()

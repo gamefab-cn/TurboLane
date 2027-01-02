@@ -79,6 +79,8 @@ pub struct BtEngine {
     default_dir: PathBuf,
     public_session: AsyncMutex<Option<Arc<Session>>>,
     private_session: AsyncMutex<Option<Arc<Session>>>,
+    /// 可选 SOCKS5 代理地址（仅当开启 `proxy_apply_to_bt` 且生效代理为 SOCKS5 时非空）
+    socks_proxy_url: Mutex<Option<String>>,
     /// 等待用户勾选文件阶段的原始元数据缓存 (task_id -> PendingSelection)
     pending_selections: Mutex<HashMap<String, PendingSelection>>,
     /// 已启动的活跃种子句柄 (task_id -> ActiveTorrent)
@@ -92,9 +94,33 @@ impl BtEngine {
             default_dir,
             public_session: AsyncMutex::new(None),
             private_session: AsyncMutex::new(None),
+            socks_proxy_url: Mutex::new(None),
             pending_selections: Mutex::new(HashMap::new()),
             active_torrents: Mutex::new(HashMap::new()),
             db,
+        }
+    }
+
+    /// 根据最新全局设置更新 BT/磁力 SOCKS5 代理；若当前无活跃种子，立即重建会话以应用新代理
+    pub fn reconfigure_proxy(&self, settings: &crate::core::AppSettings) {
+        let next_proxy = crate::core::proxy::resolve_bt_socks_proxy(settings);
+        let changed = {
+            let mut guard = self.socks_proxy_url.lock().unwrap();
+            if *guard != next_proxy {
+                *guard = next_proxy;
+                true
+            } else {
+                false
+            }
+        };
+
+        if changed && self.active_torrents.lock().unwrap().is_empty() {
+            if let Ok(mut pub_guard) = self.public_session.try_lock() {
+                *pub_guard = None;
+            }
+            if let Ok(mut priv_guard) = self.private_session.try_lock() {
+                *priv_guard = None;
+            }
         }
     }
 
@@ -114,6 +140,16 @@ impl BtEngine {
             limits.upload_bps = NonZeroU32::new((upload_kbps * 1024).min(u32::MAX as u64) as u32);
         }
 
+        let connect_opts = self
+            .socks_proxy_url
+            .lock()
+            .unwrap()
+            .clone()
+            .map(|proxy_url| librqbit::ConnectionOptions {
+                proxy_url: Some(proxy_url),
+                ..Default::default()
+            });
+
         if is_private {
             let mut guard = self.private_session.lock().await;
             if let Some(s) = guard.as_ref() {
@@ -125,6 +161,7 @@ impl BtEngine {
                 disable_local_service_discovery: true,
                 fastresume: true,
                 ratelimits: limits,
+                connect: connect_opts,
                 client_name_and_version: Some("TurboLane/0.1".to_string()),
                 ..Default::default()
             };
@@ -148,6 +185,7 @@ impl BtEngine {
                 disable_local_service_discovery: !enable_lsd,
                 fastresume: true,
                 ratelimits: limits,
+                connect: connect_opts,
                 client_name_and_version: Some("TurboLane/0.1".to_string()),
                 ..Default::default()
             };

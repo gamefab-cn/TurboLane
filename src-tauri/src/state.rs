@@ -72,7 +72,9 @@ impl AppState {
             rate_limiter.clone(),
             db.clone(),
         ));
+        let _ = http_engine.reconfigure_proxy(&settings);
         let bt_engine = Arc::new(BtEngine::new(PathBuf::from(&settings.download_dir), db.clone()));
+        bt_engine.reconfigure_proxy(&settings);
         let media_engine = Arc::new(MediaEngine::new(data_dir.clone(), db.clone()));
         let tg_engine = Arc::new(TgEngine::new(
             data_dir.join("telegram_session.json"),
@@ -507,13 +509,28 @@ impl AppState {
 
     fn build_media_net_opts(&self) -> MediaNetworkOptions {
         let settings = self.settings.lock().unwrap().clone();
+        let (proxy_url, force_direct_proxy) = match crate::core::proxy::resolve_media_proxy_arg(&settings) {
+            Ok(crate::core::proxy::YtdlpProxyArg::Direct) => (String::new(), true),
+            Ok(crate::core::proxy::YtdlpProxyArg::Url(u)) => (u, false),
+            Ok(crate::core::proxy::YtdlpProxyArg::None) | Err(_) => (String::new(), false),
+        };
         MediaNetworkOptions {
             custom_ytdlp: settings.ytdlp_path,
             custom_ffmpeg: settings.ffmpeg_path,
-            proxy_url: settings.media_proxy_url,
+            proxy_url,
+            force_direct_proxy,
             direct_cn_sites: settings.media_direct_cn_sites,
             cookies_browser: settings.media_cookies_browser,
         }
+    }
+
+    fn resolve_installer_proxy(&self) -> String {
+        let settings = self.settings.lock().unwrap().clone();
+        crate::core::proxy::resolve_media_effective_proxy(&settings)
+            .ok()
+            .flatten()
+            .map(|p| p.url)
+            .unwrap_or_default()
     }
 
     /// 检测 yt-dlp / FFmpeg / JS 运行时工具链状态
@@ -526,19 +543,19 @@ impl AppState {
 
     /// 一键下载并安装官方 yt-dlp 到应用数据目录
     pub async fn install_ytdlp(&self) -> Result<MediaToolchainStatus, String> {
-        let proxy = self.settings.lock().unwrap().media_proxy_url.clone();
+        let proxy = self.resolve_installer_proxy();
         self.media_engine.install_ytdlp(&proxy).await
     }
 
     /// 一键下载并安装 Deno JS 运行时到应用数据目录（解决 YouTube EJS 挑战）
     pub async fn install_deno(&self) -> Result<MediaToolchainStatus, String> {
-        let proxy = self.settings.lock().unwrap().media_proxy_url.clone();
+        let proxy = self.resolve_installer_proxy();
         self.media_engine.install_deno(&proxy).await
     }
 
     /// 一键下载并安装 FFmpeg 混流器到应用数据目录（支持 YouTube/B站 1080P/4K DASH 合并）
     pub async fn install_ffmpeg(&self) -> Result<MediaToolchainStatus, String> {
-        let proxy = self.settings.lock().unwrap().media_proxy_url.clone();
+        let proxy = self.resolve_installer_proxy();
         self.media_engine.install_ffmpeg(&proxy).await
     }
 
@@ -1593,11 +1610,31 @@ impl AppState {
         guard.clone()
     }
 
-    pub fn update_settings(&self, new_settings: AppSettings) -> Result<AppSettings, String> {
+    pub fn update_settings(&self, mut new_settings: AppSettings) -> Result<AppSettings, String> {
+        let mode = new_settings.proxy_mode.trim().to_ascii_lowercase();
+        new_settings.proxy_mode = match mode.as_str() {
+            "custom" => "custom".to_string(),
+            "direct" | "off" | "none" => "direct".to_string(),
+            _ => "system".to_string(),
+        };
+        new_settings.proxy_url = new_settings.proxy_url.trim().to_string();
+        new_settings.proxy_username = new_settings.proxy_username.trim().to_string();
+        new_settings.media_proxy_url = new_settings.media_proxy_url.trim().to_string();
+
+        if !new_settings.media_proxy_url.is_empty() {
+            // 仅校验格式（保留原值以便展示或重新编辑，运行时由 normalize_proxy_url 补全协议）
+            crate::core::proxy::normalize_proxy_url(&new_settings.media_proxy_url, None, None)
+                .map_err(|e| format!("在线视频专用代理地址无效：{e}"))?;
+        }
+
+        // 先校验并应用全局代理，避免非法自定义代理地址落盘
+        self.http_engine.reconfigure_proxy(&new_settings)?;
+
         let prev_auto_start = self.settings.lock().unwrap().auto_start;
         if new_settings.auto_start != prev_auto_start {
             crate::bridge::autostart::set_autostart_enabled(new_settings.auto_start)?;
         }
+        self.bt_engine.reconfigure_proxy(&new_settings);
         self.buffer_pool
             .reconfigure(new_settings.buffer_pool_mb, new_settings.block_size_mb);
         self.rate_limiter.update_limits_kbps(

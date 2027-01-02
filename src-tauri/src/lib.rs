@@ -262,6 +262,8 @@ pub fn run() {
             commands::refresh_task_link,
             commands::get_settings,
             commands::update_settings,
+            commands::detect_system_proxy,
+            commands::test_proxy_connection,
             commands::check_github_update,
             commands::open_external_url,
             commands::get_browser_integration_status,

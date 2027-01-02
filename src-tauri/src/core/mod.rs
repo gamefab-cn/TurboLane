@@ -3,6 +3,7 @@ pub mod buffer_pool;
 pub mod disk_io;
 pub mod http_engine;
 pub mod media_engine;
+pub mod proxy;
 pub mod rate_limiter;
 pub mod tg_engine;
 
@@ -207,6 +208,20 @@ fn default_media_quality() -> String {
     "best".to_string()
 }
 
+fn default_proxy_mode() -> String {
+    "system".to_string()
+}
+
+/// 代理连通性测试结果
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyTestResult {
+    pub ok: bool,
+    pub effective_proxy: Option<String>,
+    pub latency_ms: Option<u64>,
+    pub message: String,
+}
+
 /// 全局应用设置
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -227,6 +242,16 @@ pub struct AppSettings {
     pub smart_magnet_detect: bool,
     pub takeover_browser_downloads: bool,
     pub min_takeover_size_kb: u64,
+    #[serde(default = "default_proxy_mode")]
+    pub proxy_mode: String,
+    #[serde(default)]
+    pub proxy_url: String,
+    #[serde(default)]
+    pub proxy_username: String,
+    #[serde(default)]
+    pub proxy_password: String,
+    #[serde(default)]
+    pub proxy_apply_to_bt: bool,
     #[serde(default = "default_true")]
     pub media_sniffing: bool,
     #[serde(default = "default_media_quality")]
@@ -282,6 +307,11 @@ impl Default for AppSettings {
             smart_magnet_detect: true,
             takeover_browser_downloads: true,
             min_takeover_size_kb: 1024,
+            proxy_mode: "system".to_string(),
+            proxy_url: String::new(),
+            proxy_username: String::new(),
+            proxy_password: String::new(),
+            proxy_apply_to_bt: false,
             media_sniffing: true,
             media_default_quality: "best".to_string(),
             ytdlp_path: String::new(),

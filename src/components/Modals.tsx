@@ -9,6 +9,7 @@ import {
   Loader2,
   Magnet,
   Music,
+  Network,
   RefreshCw,
   Search,
   Send,
@@ -25,6 +26,8 @@ import type {
   DownloadTask,
   MediaProbeResult,
   MediaToolchainStatus,
+  ProxyMode,
+  ProxyTestResult,
 } from "../types/download";
 import { api, isTauriRuntime } from "../api/tauri";
 import {
@@ -265,7 +268,7 @@ export const NewTaskModal: React.FC<NewTaskModalProps> = ({
         mode === "http"
           ? "新建多线程下载任务"
           : mode === "media"
-          ? "新建在线音视频任务 (yt-dlp)"
+          ? "新建任务"
           : mode === "magnet"
           ? "新建磁力 / BT 种子任务"
           : "新建 Telegram 多线程下载任务"
@@ -287,7 +290,7 @@ export const NewTaskModal: React.FC<NewTaskModalProps> = ({
         <button
           type="button"
           onClick={() => setMode("http")}
-          className={`flex-1 py-2 rounded-lg text-[12.5px] font-medium border transition-colors cursor-pointer ${
+          className={`flex-1 py-2 px-2 whitespace-nowrap rounded-lg text-[12px] font-medium border transition-colors cursor-pointer ${
             mode === "http"
               ? "bg-blue-600/20 border-blue-500 text-blue-300"
               : "bg-[#141b28] border-[#253147] text-[#8d9cb5] hover:text-white"
@@ -298,7 +301,7 @@ export const NewTaskModal: React.FC<NewTaskModalProps> = ({
         <button
           type="button"
           onClick={() => setMode("media")}
-          className={`flex-1 py-2 rounded-lg text-[12.5px] font-medium border transition-colors cursor-pointer ${
+          className={`flex-1 py-2 px-2 whitespace-nowrap rounded-lg text-[12px] font-medium border transition-colors cursor-pointer ${
             mode === "media"
               ? "bg-sky-600/20 border-sky-500 text-sky-300"
               : "bg-[#141b28] border-[#253147] text-[#8d9cb5] hover:text-white"
@@ -309,7 +312,7 @@ export const NewTaskModal: React.FC<NewTaskModalProps> = ({
         <button
           type="button"
           onClick={() => setMode("magnet")}
-          className={`flex-1 py-2 rounded-lg text-[12.5px] font-medium border transition-colors cursor-pointer ${
+          className={`flex-1 py-2 px-2 whitespace-nowrap rounded-lg text-[12px] font-medium border transition-colors cursor-pointer ${
             mode === "magnet"
               ? "bg-blue-600/20 border-blue-500 text-blue-300"
               : "bg-[#141b28] border-[#253147] text-[#8d9cb5] hover:text-white"
@@ -320,7 +323,7 @@ export const NewTaskModal: React.FC<NewTaskModalProps> = ({
         <button
           type="button"
           onClick={() => setMode("telegram")}
-          className={`flex-1 py-2 rounded-lg text-[12.5px] font-medium border transition-colors cursor-pointer ${
+          className={`flex-1 py-2 px-2 whitespace-nowrap rounded-lg text-[12px] font-medium border transition-colors cursor-pointer ${
             mode === "telegram"
               ? "bg-sky-600/20 border-sky-500 text-sky-300"
               : "bg-[#141b28] border-[#253147] text-[#8d9cb5] hover:text-white"
@@ -984,17 +987,44 @@ export const SettingsModal: React.FC<{
   ) => Promise<void>;
 }> = ({ settings, onClose, onSave, onDownloadUpdateAsset }) => {
   const inTauri = isTauriRuntime();
-  const [form, setForm] = useState<AppSettings>({ ...settings });
+  const [form, setForm] = useState<AppSettings>({
+    ...settings,
+    proxyMode: settings.proxyMode || "system",
+    proxyUrl: settings.proxyUrl ?? "",
+    proxyUsername: settings.proxyUsername ?? "",
+    proxyPassword: settings.proxyPassword ?? "",
+    proxyApplyToBt: Boolean(settings.proxyApplyToBt),
+  });
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
 
-  const [currentVersion, setCurrentVersion] = useState("0.2.5");
+  const [systemProxy, setSystemProxy] = useState<string | null>(null);
+  const [detectingProxy, setDetectingProxy] = useState(false);
+  const [testingProxy, setTestingProxy] = useState(false);
+  const [proxyTestResult, setProxyTestResult] = useState<ProxyTestResult | null>(
+    null
+  );
+
+  const [currentVersion, setCurrentVersion] = useState("0.2.8");
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [downloadingMode, setDownloadingMode] = useState<
     "download" | "install" | null
   >(null);
   const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
+
+  const refreshSystemProxy = async () => {
+    if (!inTauri) return;
+    setDetectingProxy(true);
+    try {
+      const detected = await api.detectSystemProxy();
+      setSystemProxy(detected);
+    } catch {
+      setSystemProxy(null);
+    } finally {
+      setDetectingProxy(false);
+    }
+  };
 
   useEffect(() => {
     if (!inTauri) return;
@@ -1007,7 +1037,35 @@ export const SettingsModal: React.FC<{
         setForm((prev) => ({ ...prev, autoStart: Boolean(latest.autoStart) }))
       )
       .catch(() => {});
+    refreshSystemProxy();
   }, [inTauri]);
+
+  const handleTestProxy = async () => {
+    if (!inTauri) {
+      setProxyTestResult({
+        ok: false,
+        effectiveProxy: null,
+        latencyMs: null,
+        message: "浏览器预览模式无法调用桌面端网络代理测试",
+      });
+      return;
+    }
+    setTestingProxy(true);
+    setProxyTestResult(null);
+    try {
+      const res = await api.testProxyConnection(form);
+      setProxyTestResult(res);
+    } catch (e) {
+      setProxyTestResult({
+        ok: false,
+        effectiveProxy: null,
+        latencyMs: null,
+        message: String(e),
+      });
+    } finally {
+      setTestingProxy(false);
+    }
+  };
 
   const handleCheckUpdate = async () => {
     if (!inTauri) {
@@ -1187,6 +1245,163 @@ export const SettingsModal: React.FC<{
           </div>
         </div>
 
+        {/* 全局网络代理设置 */}
+        <div className="pt-3 border-t border-[#1e283b] space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 text-[13px] font-medium text-[#e6edf3]">
+              <Network className="w-4 h-4 text-sky-400" />
+              <span>全局网络代理（HTTP / HTTPS / SOCKS5）</span>
+            </div>
+            <button
+              type="button"
+              disabled={testingProxy}
+              onClick={handleTestProxy}
+              className="px-2.5 py-1 rounded-lg bg-[#1a2740] hover:bg-[#233454] disabled:opacity-60 border border-[#2f456e] text-[11.5px] font-medium text-sky-200 inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              {testingProxy ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Globe className="w-3.5 h-3.5 text-sky-400" />
+              )}
+              {testingProxy ? "测试中..." : "测试代理连通性"}
+            </button>
+          </div>
+
+          <div className="grid grid-cols-3 gap-2">
+            {(
+              [
+                { id: "system", label: "跟随系统代理" },
+                { id: "custom", label: "自定义代理" },
+                { id: "direct", label: "直连（不使用）" },
+              ] as { id: ProxyMode; label: string }[]
+            ).map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => {
+                  setForm({ ...form, proxyMode: item.id });
+                  setProxyTestResult(null);
+                }}
+                className={`py-1.5 px-2 rounded-lg text-[12px] font-medium border transition-colors cursor-pointer ${
+                  form.proxyMode === item.id
+                    ? "bg-sky-600/20 border-sky-500 text-sky-300"
+                    : "bg-[#0f141f] border-[#27344d] text-[#8d9cb5] hover:text-white"
+                }`}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+
+          {form.proxyMode === "system" && (
+            <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-[#0f141f] border border-[#24314a] text-[12px]">
+              <div className="text-[#9fb0cc] truncate">
+                当前系统代理：
+                {detectingProxy ? (
+                  <span className="text-[#7c8ba4]">检测中...</span>
+                ) : systemProxy ? (
+                  <span className="font-mono text-emerald-300">{systemProxy}</span>
+                ) : (
+                  <span className="text-[#7c8ba4]">未开启（自动直连）</span>
+                )}
+              </div>
+              <button
+                type="button"
+                disabled={detectingProxy}
+                onClick={refreshSystemProxy}
+                className="text-[11.5px] text-sky-400 hover:text-sky-300 inline-flex items-center gap-1 shrink-0 cursor-pointer"
+              >
+                <RefreshCw
+                  className={`w-3 h-3 ${detectingProxy ? "animate-spin" : ""}`}
+                />
+                重新检测
+              </button>
+            </div>
+          )}
+
+          {form.proxyMode === "custom" && (
+            <div className="space-y-2.5">
+              <div>
+                <label className="block text-[#9fb0cc] mb-1 text-[12px]">
+                  代理服务器地址（支持 http / https / socks5 / socks5h）
+                </label>
+                <input
+                  type="text"
+                  value={form.proxyUrl}
+                  onChange={(e) =>
+                    setForm({ ...form, proxyUrl: e.target.value })
+                  }
+                  placeholder="例如 http://127.0.0.1:7890 或 socks5h://127.0.0.1:7891"
+                  className="w-full px-3 py-2 rounded-lg bg-[#0f141f] border border-[#27344d] text-[#e6edf3] font-mono text-[12px]"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-[#9fb0cc] mb-1 text-[12px]">
+                    用户名（可选）
+                  </label>
+                  <input
+                    type="text"
+                    value={form.proxyUsername}
+                    onChange={(e) =>
+                      setForm({ ...form, proxyUsername: e.target.value })
+                    }
+                    placeholder="无认证可留空"
+                    className="w-full px-3 py-1.5 rounded-lg bg-[#0f141f] border border-[#27344d] text-[#e6edf3] text-[12px]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[#9fb0cc] mb-1 text-[12px]">
+                    密码（可选）
+                  </label>
+                  <input
+                    type="password"
+                    value={form.proxyPassword}
+                    onChange={(e) =>
+                      setForm({ ...form, proxyPassword: e.target.value })
+                    }
+                    placeholder="无认证可留空"
+                    className="w-full px-3 py-1.5 rounded-lg bg-[#0f141f] border border-[#27344d] text-[#e6edf3] text-[12px]"
+                  />
+                </div>
+              </div>
+            </div>
+          )}
+
+          {form.proxyMode !== "direct" && (
+            <label className="flex items-center gap-2 text-[#c5d0e3] cursor-pointer text-[12px]">
+              <input
+                type="checkbox"
+                checked={form.proxyApplyToBt}
+                onChange={(e) =>
+                  setForm({ ...form, proxyApplyToBt: e.target.checked })
+                }
+                className="accent-sky-500"
+              />
+              <span>
+                BT / 磁力也走 SOCKS5 代理（仅在生效代理为 socks5:// 或 socks5h:// 时启用）
+              </span>
+            </label>
+          )}
+
+          {proxyTestResult && (
+            <div
+              className={`px-3 py-2 rounded-lg border text-[12px] flex items-center justify-between gap-2 ${
+                proxyTestResult.ok
+                  ? "bg-emerald-500/10 border-emerald-500/35 text-emerald-300"
+                  : "bg-rose-500/10 border-rose-500/35 text-rose-300"
+              }`}
+            >
+              <span className="break-all">{proxyTestResult.message}</span>
+              {proxyTestResult.latencyMs !== null && (
+                <span className="shrink-0 font-mono text-[11.5px] text-emerald-200">
+                  {proxyTestResult.latencyMs} ms
+                </span>
+              )}
+            </div>
+          )}
+        </div>
+
         {/* 在线音视频配置（使用应用内置 yt-dlp / FFmpeg） */}
         <div className="pt-2 border-t border-[#1e283b] space-y-3">
           <div className="grid grid-cols-2 gap-3">
@@ -1229,7 +1444,7 @@ export const SettingsModal: React.FC<{
           </div>
           <div>
             <label className="block text-[#9fb0cc] mb-1">
-              在线视频代理（YouTube/X 等，留空跟随系统）
+              在线视频专用代理（可选覆写，留空则跟随上方全局代理）
             </label>
             <input
               type="text"
@@ -1237,7 +1452,7 @@ export const SettingsModal: React.FC<{
               onChange={(e) =>
                 setForm({ ...form, mediaProxyUrl: e.target.value })
               }
-              placeholder="http://127.0.0.1:7890 或 socks5://..."
+              placeholder="留空自动使用全局代理；单独指定示例 http://127.0.0.1:7890"
               className="w-full px-3 py-2 rounded-lg bg-[#0f141f] border border-[#27344d] text-[#e6edf3] font-mono text-[12px]"
             />
           </div>

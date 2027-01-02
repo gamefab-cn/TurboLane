@@ -121,6 +121,15 @@ export interface DownloadTask {
   updatedAt: number;
 }
 
+export type ProxyMode = "system" | "custom" | "direct";
+
+export interface ProxyTestResult {
+  ok: boolean;
+  effectiveProxy: string | null;
+  latencyMs: number | null;
+  message: string;
+}
+
 export interface AppSettings {
   autoStart: boolean;
   downloadDir: string;
@@ -137,6 +146,11 @@ export interface AppSettings {
   smartMagnetDetect: boolean;
   takeoverBrowserDownloads: boolean;
   minTakeoverSizeKb: number;
+  proxyMode: ProxyMode;
+  proxyUrl: string;
+  proxyUsername: string;
+  proxyPassword: string;
+  proxyApplyToBt: boolean;
   mediaSniffing: boolean;
   mediaDefaultQuality: string;
   ytdlpPath: string;

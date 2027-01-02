@@ -444,6 +444,16 @@ pub fn update_settings(
     state.update_settings(settings)
 }
 
+#[tauri::command]
+pub fn detect_system_proxy() -> Option<String> {
+    crate::core::proxy::detect_system_proxy().map(|u| crate::core::proxy::mask_proxy_url(&u))
+}
+
+#[tauri::command]
+pub async fn test_proxy_connection(settings: AppSettings) -> crate::core::ProxyTestResult {
+    crate::core::proxy::test_proxy_connection(&settings).await
+}
+
 const GITHUB_REPO: &str = "gamefab-cn/TurboLane";
 
 #[tauri::command]
@@ -451,20 +461,14 @@ pub async fn check_github_update(
     state: State<'_, Arc<AppState>>,
 ) -> Result<AppUpdateInfo, String> {
     let current_version = env!("CARGO_PKG_VERSION").to_string();
-    let proxy_url = state.get_settings().media_proxy_url;
-
-    let mut builder = reqwest::Client::builder()
-        .user_agent(format!("TurboLane/{current_version}"))
-        .timeout(std::time::Duration::from_secs(15));
-    let clean_proxy = proxy_url.trim();
-    if !clean_proxy.is_empty() {
-        if let Ok(proxy) = reqwest::Proxy::all(clean_proxy) {
-            builder = builder.proxy(proxy);
-        }
-    }
-    let client = builder
-        .build()
-        .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
+    let settings = state.get_settings();
+    let effective = crate::core::proxy::resolve_media_effective_proxy(&settings).unwrap_or(None);
+    let client = crate::core::proxy::build_reqwest_client_for_proxy(
+        effective.as_ref(),
+        &format!("TurboLane/{current_version}"),
+        std::time::Duration::from_secs(10),
+        Some(std::time::Duration::from_secs(15)),
+    )?;
 
     let api_url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
     let api_resp = client

@@ -261,9 +261,27 @@ pub fn try_steal_segment(segments: &mut Vec<SegmentState>, min_remaining: u64) -
     Some(new_id)
 }
 
+struct ProxyClientState {
+    settings: crate::core::AppSettings,
+    resolved_proxy_url: Option<String>,
+    client: Client,
+}
+
+fn build_http_engine_client(settings: &crate::core::AppSettings) -> Result<(Option<String>, Client), String> {
+    let effective = crate::core::proxy::resolve_effective_proxy(settings)?;
+    let resolved_url = effective.as_ref().map(|p| p.url.clone());
+    let client = crate::core::proxy::build_reqwest_client_for_proxy(
+        effective.as_ref(),
+        DEFAULT_USER_AGENT,
+        Duration::from_secs(20),
+        None,
+    )?;
+    Ok((resolved_url, client))
+}
+
 /// HTTP 下载运行时上下文（供 State 持有与实时采样）
 pub struct HttpEngine {
-    client: Client,
+    proxy_state: Mutex<ProxyClientState>,
     buffer_pool: BufferPool,
     rate_limiter: RateLimiter,
     db: Database,
@@ -271,18 +289,52 @@ pub struct HttpEngine {
 
 impl HttpEngine {
     pub fn new(buffer_pool: BufferPool, rate_limiter: RateLimiter, db: Database) -> Self {
-        let client = Client::builder()
-            .connect_timeout(Duration::from_secs(20))
-            .pool_max_idle_per_host(32)
-            .redirect(reqwest::redirect::Policy::limited(10))
-            .build()
-            .unwrap_or_else(|_| Client::new());
+        let defaults = crate::core::AppSettings::default();
+        let (resolved_proxy_url, client) = build_http_engine_client(&defaults).unwrap_or_else(|_| {
+            let fallback = Client::builder()
+                .connect_timeout(Duration::from_secs(20))
+                .pool_max_idle_per_host(32)
+                .redirect(reqwest::redirect::Policy::limited(10))
+                .build()
+                .unwrap_or_else(|_| Client::new());
+            (None, fallback)
+        });
         Self {
-            client,
+            proxy_state: Mutex::new(ProxyClientState {
+                settings: defaults,
+                resolved_proxy_url,
+                client,
+            }),
             buffer_pool,
             rate_limiter,
             db,
         }
+    }
+
+    /// 根据最新全局设置热更新 HTTP 代理客户端（支持 HTTP / HTTPS / SOCKS5 与系统代理）
+    pub fn reconfigure_proxy(&self, settings: &crate::core::AppSettings) -> Result<(), String> {
+        let (resolved_proxy_url, client) = build_http_engine_client(settings)?;
+        let mut guard = self.proxy_state.lock().unwrap();
+        guard.settings = settings.clone();
+        guard.resolved_proxy_url = resolved_proxy_url;
+        guard.client = client;
+        Ok(())
+    }
+
+    /// 获取当前可用 HTTP 客户端；若处于「跟随系统代理」模式则实时感知系统代理开关变化
+    fn current_client(&self) -> Client {
+        let mut guard = self.proxy_state.lock().unwrap();
+        let mode = guard.settings.proxy_mode.trim().to_ascii_lowercase();
+        if mode.is_empty() || mode == "system" {
+            let live_proxy = crate::core::proxy::detect_system_proxy();
+            if live_proxy != guard.resolved_proxy_url {
+                if let Ok((resolved_url, new_client)) = build_http_engine_client(&guard.settings) {
+                    guard.resolved_proxy_url = resolved_url;
+                    guard.client = new_client;
+                }
+            }
+        }
+        guard.client.clone()
     }
 
     pub async fn probe(
@@ -290,7 +342,8 @@ impl HttpEngine {
         url: &str,
         headers: &HashMap<String, String>,
     ) -> Result<ProbeResult, String> {
-        probe_http_resource(&self.client, url, headers).await
+        let client = self.current_client();
+        probe_http_resource(&client, url, headers).await
     }
 
     /// 启动或恢复一个 HTTP 多线程任务，实时同步状态到共享任务表并每 1s 持久化到 SQLite
@@ -584,7 +637,7 @@ impl HttpEngine {
         cancel: CancellationToken,
         steal_threshold: u64,
     ) -> tokio::task::JoinHandle<()> {
-        let client = self.client.clone();
+        let client = self.current_client();
         let buffer_pool = self.buffer_pool.clone();
         let rate_limiter = self.rate_limiter.clone();
 
@@ -809,7 +862,7 @@ impl HttpEngine {
         fatal_error: Arc<Mutex<Option<String>>>,
         cancel: CancellationToken,
     ) -> tokio::task::JoinHandle<()> {
-        let client = self.client.clone();
+        let client = self.current_client();
         let buffer_pool = self.buffer_pool.clone();
         let rate_limiter = self.rate_limiter.clone();
 
